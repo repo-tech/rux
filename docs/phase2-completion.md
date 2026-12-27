@@ -92,8 +92,9 @@ No performance claim is made. Capture scripts preserve machine-readable evidence
 ## 9. Git
 
 - Implementation commit: `36ec80e`
+- Documentation commit: `73d2e81`
 - Branch: `main`
-- Push status: pending final push verification.
+- Push status: pushed successfully to `origin/main`.
 
 ## 10. Next phase
 
