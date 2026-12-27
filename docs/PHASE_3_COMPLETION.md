@@ -6,6 +6,15 @@
 the next boot implementation, but the acceptance criterion for real Linux boot
 was not demonstrated on this machine.
 
+## Git and CI
+
+- Implementation commit: `3bf9ebc`
+- Branch: `main`
+- Push status: pushed to `origin/main`
+- Linux CI: passed
+- Windows CI: passed
+- CI run: https://github.com/repo-tech/rux/actions/runs/52146617003
+
 ## Implemented
 
 - Repository, architecture, and capability audit.
