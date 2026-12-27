@@ -2,8 +2,10 @@
 
 Rux is planned to be a Rust-native Linux runtime and management platform for Windows.
 
-**Current status:** Phase 1 foundation. This repository does not yet create or boot
-Linux virtual machines. It does provide a Rust workspace and a Windows diagnostic CLI.
+**Current status:** Phase 2 virtualization foundation. Rux provides a portable
+hypervisor abstraction, deterministic mock lifecycle backend, Windows WHP capability
+detection, and dynamic WHP partition create/setup/delete integration. It does not
+yet configure virtual processors or boot Linux guests.
 
 Rux is not WSL, WSL's frontend, Docker Desktop, a wrapper around `wsl.exe`, or a
 third-party VM launcher.

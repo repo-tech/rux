@@ -1,6 +1,34 @@
 use rux_core::{BackendKind, Platform, PlatformCapabilities, RuxError, RuxErrorKind};
+use rux_hypervisor::{
+    BackendCapabilities as HypervisorCapabilities, BackendKind as HypervisorKind,
+    HypervisorBackend, LifecycleError, VmConfig, VmState,
+};
 
 pub struct WindowsPlatform;
+
+pub struct WindowsHypervisorPlatformBackend {
+    initialized: bool,
+    partition: Option<usize>,
+    config: Option<VmConfig>,
+    state: VmState,
+}
+
+impl Default for WindowsHypervisorPlatformBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsHypervisorPlatformBackend {
+    pub fn new() -> Self {
+        Self {
+            initialized: false,
+            partition: None,
+            config: None,
+            state: VmState::Deleted,
+        }
+    }
+}
 
 impl Platform for WindowsPlatform {
     fn capabilities(&self) -> Result<PlatformCapabilities, RuxError> {
@@ -38,6 +66,277 @@ impl Platform for WindowsPlatform {
     }
 }
 
+impl HypervisorBackend for WindowsHypervisorPlatformBackend {
+    fn kind(&self) -> HypervisorKind {
+        HypervisorKind::WindowsHypervisorPlatform
+    }
+
+    fn capabilities(&self) -> HypervisorCapabilities {
+        #[cfg(target_os = "windows")]
+        {
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+            let dll_present = std::path::Path::new(&system_root)
+                .join("System32")
+                .join("WinHvPlatform.dll")
+                .is_file();
+            HypervisorCapabilities {
+                kind: HypervisorKind::WindowsHypervisorPlatform,
+                available: dll_present,
+                host_version_supported: read_windows_build() >= 18362,
+                virtualization_enabled: false,
+                elevated_verification_required: true,
+                detail: if dll_present {
+                    "WinHvPlatform.dll found; feature and firmware state require elevated verification"
+                        .to_string()
+                } else {
+                    "WinHvPlatform.dll is unavailable".to_string()
+                },
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            HypervisorCapabilities {
+                kind: HypervisorKind::WindowsHypervisorPlatform,
+                available: false,
+                host_version_supported: false,
+                virtualization_enabled: false,
+                elevated_verification_required: false,
+                detail: "Windows Hypervisor Platform is unavailable on this host".to_string(),
+            }
+        }
+    }
+
+    fn initialize(&mut self) -> Result<(), LifecycleError> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err(LifecycleError::UnsupportedHost(
+                "Windows Hypervisor Platform requires Windows".to_string(),
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let capabilities = self.capabilities();
+            if !capabilities.host_version_supported {
+                return Err(LifecycleError::UnsupportedHost(
+                    "Windows build 18362 or newer is required".to_string(),
+                ));
+            }
+            if !capabilities.available {
+                return Err(LifecycleError::UnsupportedHost(
+                    "WinHvPlatform.dll is unavailable; enable Windows Hypervisor Platform"
+                        .to_string(),
+                ));
+            }
+            self.initialized = true;
+            Ok(())
+        }
+    }
+
+    fn create_vm(&mut self, config: VmConfig) -> Result<VmState, LifecycleError> {
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        config.validate()?;
+        if self.partition.is_some() {
+            return Err(LifecycleError::AlreadyExists(config.name));
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err(LifecycleError::UnsupportedHost(
+                "Windows Hypervisor Platform requires Windows".to_string(),
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::FreeLibrary;
+            use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+            let mut dll_name = "WinHvPlatform.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>();
+            let library = unsafe { LoadLibraryW(dll_name.as_mut_ptr()) };
+            if library.is_null() {
+                return Err(LifecycleError::UnsupportedHost(
+                    "could not load WinHvPlatform.dll".to_string(),
+                ));
+            }
+
+            let create_name = std::ffi::CString::new("WHvCreatePartition")
+                .map_err(|_| LifecycleError::Operation("invalid API symbol".to_string()))?;
+            let setup_name = std::ffi::CString::new("WHvSetupPartition")
+                .map_err(|_| LifecycleError::Operation("invalid API symbol".to_string()))?;
+            let delete_name = std::ffi::CString::new("WHvDeletePartition")
+                .map_err(|_| LifecycleError::Operation("invalid API symbol".to_string()))?;
+
+            type CreatePartition = unsafe extern "system" fn(*mut usize) -> i32;
+            type SetupPartition = unsafe extern "system" fn(usize) -> i32;
+            type DeletePartition = unsafe extern "system" fn(usize) -> i32;
+
+            let create_address = match unsafe { get_proc_address(library, create_name.as_ptr()) } {
+                Some(address) => address,
+                None => {
+                    unsafe { FreeLibrary(library) };
+                    return Err(LifecycleError::UnsupportedHost(
+                        "WHvCreatePartition is unavailable".to_string(),
+                    ));
+                }
+            };
+            let setup_address = match unsafe { get_proc_address(library, setup_name.as_ptr()) } {
+                Some(address) => address,
+                None => {
+                    unsafe { FreeLibrary(library) };
+                    return Err(LifecycleError::UnsupportedHost(
+                        "WHvSetupPartition is unavailable".to_string(),
+                    ));
+                }
+            };
+            let delete_address = match unsafe { get_proc_address(library, delete_name.as_ptr()) } {
+                Some(address) => address,
+                None => {
+                    unsafe { FreeLibrary(library) };
+                    return Err(LifecycleError::UnsupportedHost(
+                        "WHvDeletePartition is unavailable".to_string(),
+                    ));
+                }
+            };
+
+            let create: CreatePartition = unsafe { std::mem::transmute(create_address) };
+            let setup: SetupPartition = unsafe { std::mem::transmute(setup_address) };
+            let delete_partition: DeletePartition = unsafe { std::mem::transmute(delete_address) };
+
+            let mut partition = 0usize;
+            let create_result = unsafe { create(&mut partition) };
+            if create_result != 0 {
+                unsafe { FreeLibrary(library) };
+                return Err(LifecycleError::PrivilegeRequired(format!(
+                    "WHvCreatePartition failed with HRESULT 0x{:08X}; enable WHP and run with required privileges",
+                    create_result as u32
+                )));
+            }
+
+            let setup_result = unsafe { setup(partition) };
+            if setup_result != 0 {
+                let _ = unsafe { delete_partition(partition) };
+                unsafe { FreeLibrary(library) };
+                return Err(LifecycleError::Operation(format!(
+                    "WHvSetupPartition failed with HRESULT 0x{:08X}",
+                    setup_result as u32
+                )));
+            }
+
+            self.partition = Some(partition);
+            self.config = Some(config);
+            self.state = VmState::Created;
+            unsafe { FreeLibrary(library) };
+            Ok(VmState::Created)
+        }
+    }
+
+    fn start_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+        let Some(config) = &self.config else {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        };
+        if config.name != name {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        }
+        Err(LifecycleError::UnsupportedHost(
+            "real WHP execution requires virtual processor setup and kernel boot; this remains in Phase 3"
+                .to_string(),
+        ))
+    }
+
+    fn stop_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+        let Some(config) = &self.config else {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        };
+        if config.name != name {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        }
+        Err(LifecycleError::UnsupportedHost(
+            "real WHP shutdown requires the running-VM lifecycle; this remains in Phase 3"
+                .to_string(),
+        ))
+    }
+
+    fn status(&self, name: &str) -> Result<VmState, LifecycleError> {
+        let Some(config) = &self.config else {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        };
+        if config.name != name {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        }
+        if self.partition.is_none() {
+            Ok(VmState::Deleted)
+        } else {
+            Ok(self.state)
+        }
+    }
+
+    fn delete_vm(&mut self, name: &str) -> Result<(), LifecycleError> {
+        let Some(config) = &self.config else {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        };
+        if config.name != name {
+            return Err(LifecycleError::NotFound(name.to_string()));
+        }
+        if self.state == VmState::Running {
+            return Err(LifecycleError::InvalidTransition {
+                vm: name.to_string(),
+                from: VmState::Running,
+                to: VmState::Deleted,
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::FreeLibrary;
+            use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+            let mut dll_name = "WinHvPlatform.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>();
+            let library = unsafe { LoadLibraryW(dll_name.as_mut_ptr()) };
+            if !library.is_null() {
+                if let Ok(symbol) = std::ffi::CString::new("WHvDeletePartition") {
+                    if let Some(address) = unsafe { get_proc_address(library, symbol.as_ptr()) } {
+                        type DeletePartition = unsafe extern "system" fn(usize) -> i32;
+                        let delete_partition: DeletePartition =
+                            unsafe { std::mem::transmute(address) };
+                        if let Some(partition) = self.partition {
+                            let result = unsafe { delete_partition(partition) };
+                            if result != 0 {
+                                unsafe { FreeLibrary(library) };
+                                return Err(LifecycleError::Cleanup(format!(
+                                    "WHvDeletePartition failed with HRESULT 0x{:08X}",
+                                    result as u32
+                                )));
+                            }
+                        }
+                    }
+                }
+                unsafe { FreeLibrary(library) };
+            }
+        }
+
+        self.partition = None;
+        self.config = None;
+        self.state = VmState::Deleted;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn get_proc_address(
+    library: *mut std::ffi::c_void,
+    name: *const i8,
+) -> Option<unsafe extern "system" fn() -> isize> {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    GetProcAddress(library, name.cast())
+}
+
 fn read_windows_build() -> u32 {
     #[cfg(target_os = "windows")]
     {
@@ -58,7 +357,6 @@ fn read_windows_build() -> u32 {
         if open_result != 0 {
             return 0;
         }
-
         let mut data = [0u16; 32];
         let mut size = (data.len() * std::mem::size_of::<u16>())
             .try_into()
@@ -80,7 +378,6 @@ fn read_windows_build() -> u32 {
         if query_result != 0 {
             return 0;
         }
-
         let length = data
             .iter()
             .position(|character| *character == 0)
@@ -111,5 +408,34 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn whp_initialization_is_not_reported_as_running() {
+        let mut backend = WindowsHypervisorPlatformBackend::new();
+        let result = backend.initialize();
+        if cfg!(target_os = "windows") {
+            assert!(result.is_ok() || matches!(result, Err(LifecycleError::UnsupportedHost(_))));
+        } else {
+            assert!(matches!(result, Err(LifecycleError::UnsupportedHost(_))));
+        }
+        assert_ne!(backend.status("missing"), Ok(VmState::Running));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an elevated Windows Hypervisor Platform integration runner"]
+    fn real_whp_partition_can_be_created_and_deleted() {
+        let mut backend = WindowsHypervisorPlatformBackend::new();
+        backend.initialize().unwrap();
+        let config = VmConfig {
+            name: "rux-phase2-test".to_string(),
+            cpus: 1,
+            memory_mb: 128,
+        };
+        let state = backend.create_vm(config).unwrap();
+        assert_eq!(state, VmState::Created);
+        assert_eq!(backend.status("rux-phase2-test").unwrap(), VmState::Created);
+        backend.delete_vm("rux-phase2-test").unwrap();
     }
 }

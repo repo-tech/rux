@@ -6,16 +6,16 @@ Rux is a Cargo workspace with a host-neutral core, configuration crate,
 Windows platform detector, and CLI. No VM or Linux kernel backend is implemented
 yet.
 
-## Proposed runtime boundary
+## Phase 2 runtime boundary
 
 ```text
 CLI / SDK
     |
 Core lifecycle API
     |
-Platform backend trait
+Host-neutral HypervisorBackend trait
     |
-WHP or HCS implementation
+Mock backend or Windows WHP implementation
     |
 Linux kernel and guest
 ```

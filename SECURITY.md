@@ -1,7 +1,8 @@
 # Security
 
-Rux is not yet a VM runtime. Until a real isolation backend exists, no guest
-execution or network isolation is claimed.
+Phase 2 is a virtualization integration foundation, not a complete VM runtime.
+The Windows backend may create and set up a WHP partition, but it does not execute
+guest code or claim that a VM is running. No privilege escalation is performed.
 
 ## Current threat model
 

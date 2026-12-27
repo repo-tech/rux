@@ -16,6 +16,7 @@ clap.workspace = true
 rux-config = { path = "../rux-config" }
 rux-core = { path = "../rux-core" }
 rux-platform-windows = { path = "../rux-platform-windows" }
+rux-hypervisor = { path = "../rux-hypervisor" }
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

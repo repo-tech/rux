@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
 use rux_core::{CapabilityStatus, DoctorCheck, Platform};
+use rux_hypervisor::HypervisorBackend;
+use rux_platform_windows::WindowsHypervisorPlatformBackend;
 use rux_platform_windows::WindowsPlatform;
 
 #[derive(Debug, Parser)]
@@ -19,6 +21,19 @@ enum Commands {
     Config,
     /// Display runtime status.
     Status,
+    /// List virtualization backends.
+    Backend {
+        #[command(subcommand)]
+        command: BackendCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackendCommands {
+    /// List backend implementations and availability.
+    List,
+    /// Show details for a backend.
+    Info,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -36,6 +51,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Info => info()?,
         Commands::Config => config()?,
         Commands::Status => status()?,
+        Commands::Backend { command } => backend(command)?,
     }
     Ok(())
 }
@@ -105,8 +121,44 @@ fn config() -> anyhow::Result<()> {
 }
 
 fn status() -> anyhow::Result<()> {
-    println!("status=uninitialized");
+    let mut backend = WindowsHypervisorPlatformBackend::new();
+    let capabilities = backend.capabilities();
+    match backend.initialize() {
+        Ok(()) => println!("status=probe-ready"),
+        Err(error) => println!("status=unavailable: {error}"),
+    }
     println!("vm=not-created");
-    println!("backend=not-implemented");
+    println!("backend={}", serde_json::to_string(&capabilities)?);
+    Ok(())
+}
+
+fn backend(command: BackendCommands) -> anyhow::Result<()> {
+    let mut whp = WindowsHypervisorPlatformBackend::new();
+    let whp_capabilities = whp.capabilities();
+    let mock = rux_hypervisor::MockBackend::new();
+    let mock_capabilities = mock.capabilities();
+
+    match command {
+        BackendCommands::List => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&[whp_capabilities, mock_capabilities,])?
+            );
+        }
+        BackendCommands::Info => {
+            let initialization = match whp.initialize() {
+                Ok(()) => "probe-ready".to_string(),
+                Err(error) => error.to_string(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "kind": "windows-whp",
+                    "capabilities": whp.capabilities(),
+                    "initialization": initialization,
+                }))?
+            );
+        }
+    }
     Ok(())
 }

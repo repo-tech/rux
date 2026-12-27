@@ -8,7 +8,8 @@ publish.workspace = true
 
 [dependencies]
 rux-core = { path = "../rux-core" }
+rux-hypervisor = { path = "../rux-hypervisor" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_LibraryLoader"] }
 

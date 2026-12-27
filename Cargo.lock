@@ -256,6 +256,7 @@ dependencies = [
  "clap",
  "rux-config",
  "rux-core",
+ "rux-hypervisor",
  "rux-platform-windows",
  "serde_json",
  "toml",
@@ -283,10 +284,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rux-hypervisor"
+version = "0.1.0"
+dependencies = [
+ "rux-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "rux-platform-windows"
 version = "0.1.0"
 dependencies = [
  "rux-core",
+ "rux-hypervisor",
  "windows-sys 0.59.0",
 ]
 
