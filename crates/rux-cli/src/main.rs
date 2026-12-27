@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use rux_core::{CapabilityStatus, DoctorCheck, Platform};
 use rux_hypervisor::HypervisorBackend;
+use rux_platform_windows::HostComputeSystemBackend;
 use rux_platform_windows::WindowsHypervisorPlatformBackend;
 use rux_platform_windows::WindowsPlatform;
 
@@ -26,6 +27,21 @@ enum Commands {
         #[command(subcommand)]
         command: BackendCommands,
     },
+    /// Distribution catalog operations.
+    Distro {
+        #[command(subcommand)]
+        command: DistroCommands,
+    },
+    /// Kernel artifact operations.
+    Kernel {
+        #[command(subcommand)]
+        command: KernelCommands,
+    },
+    /// Display the public API contract.
+    Api {
+        #[command(subcommand)]
+        command: ApiCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -33,6 +49,28 @@ enum BackendCommands {
     /// List backend implementations and availability.
     List,
     /// Show details for a backend.
+    Info,
+}
+
+#[derive(Debug, Subcommand)]
+enum DistroCommands {
+    /// List officially sourced distributions available for future image import.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum KernelCommands {
+    /// Verify a local kernel file and print its SHA-256 checksum.
+    Verify {
+        /// Path to the Linux kernel image.
+        #[arg(long)]
+        path: std::path::PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApiCommands {
+    /// Print the versioned Rux integration contract.
     Info,
 }
 
@@ -52,6 +90,9 @@ fn main() -> anyhow::Result<()> {
         Commands::Config => config()?,
         Commands::Status => status()?,
         Commands::Backend { command } => backend(command)?,
+        Commands::Distro { command } => distro(command)?,
+        Commands::Kernel { command } => kernel(command)?,
+        Commands::Api { command } => api(command)?,
     }
     Ok(())
 }
@@ -135,6 +176,8 @@ fn status() -> anyhow::Result<()> {
 fn backend(command: BackendCommands) -> anyhow::Result<()> {
     let mut whp = WindowsHypervisorPlatformBackend::new();
     let whp_capabilities = whp.capabilities();
+    let mut hcs = HostComputeSystemBackend::new();
+    let hcs_capabilities = hcs.capabilities();
     let mock = rux_hypervisor::MockBackend::new();
     let mock_capabilities = mock.capabilities();
 
@@ -142,21 +185,69 @@ fn backend(command: BackendCommands) -> anyhow::Result<()> {
         BackendCommands::List => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&[whp_capabilities, mock_capabilities,])?
+                serde_json::to_string_pretty(&[
+                    whp_capabilities,
+                    hcs_capabilities,
+                    mock_capabilities,
+                ])?
             );
         }
         BackendCommands::Info => {
-            let initialization = match whp.initialize() {
+            let whp_initialization = match whp.initialize() {
+                Ok(()) => "probe-ready".to_string(),
+                Err(error) => error.to_string(),
+            };
+            let hcs_initialization = match hcs.initialize() {
                 Ok(()) => "probe-ready".to_string(),
                 Err(error) => error.to_string(),
             };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "kind": "windows-whp",
-                    "capabilities": whp.capabilities(),
-                    "initialization": initialization,
+                    "windows-whp": {
+                        "capabilities": whp.capabilities(),
+                        "initialization": whp_initialization,
+                    },
+                    "windows-hcs": {
+                        "capabilities": hcs.capabilities(),
+                        "initialization": hcs_initialization,
+                    },
                 }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn distro(command: DistroCommands) -> anyhow::Result<()> {
+    match command {
+        DistroCommands::List => {
+            println!("{}", serde_json::to_string_pretty(&rux_distro::catalog())?);
+        }
+    }
+    Ok(())
+}
+
+fn kernel(command: KernelCommands) -> anyhow::Result<()> {
+    match command {
+        KernelCommands::Verify { path } => {
+            let checksum = rux_kernel::verify_kernel_file(&path)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            println!("path={}", path.display());
+            println!("sha256={checksum}");
+        }
+    }
+    Ok(())
+}
+
+fn api(command: ApiCommands) -> anyhow::Result<()> {
+    match command {
+        ApiCommands::Info => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rux_api::runtime_health(
+                    rux_api::HealthStatus::Degraded,
+                ))?
             );
         }
     }

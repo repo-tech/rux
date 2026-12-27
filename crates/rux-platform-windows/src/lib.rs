@@ -13,6 +13,22 @@ pub struct WindowsHypervisorPlatformBackend {
     state: VmState,
 }
 
+pub struct HostComputeSystemBackend {
+    initialized: bool,
+}
+
+impl Default for HostComputeSystemBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostComputeSystemBackend {
+    pub fn new() -> Self {
+        Self { initialized: false }
+    }
+}
+
 impl Default for WindowsHypervisorPlatformBackend {
     fn default() -> Self {
         Self::new()
@@ -328,6 +344,144 @@ impl HypervisorBackend for WindowsHypervisorPlatformBackend {
     }
 }
 
+impl HypervisorBackend for HostComputeSystemBackend {
+    fn kind(&self) -> HypervisorKind {
+        HypervisorKind::HostComputeSystem
+    }
+
+    fn capabilities(&self) -> HypervisorCapabilities {
+        #[cfg(target_os = "windows")]
+        {
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+            let dll_present = std::path::Path::new(&system_root)
+                .join("System32")
+                .join("vmcompute.dll")
+                .is_file();
+            HypervisorCapabilities {
+                kind: HypervisorKind::HostComputeSystem,
+                available: dll_present,
+                host_version_supported: read_windows_build() >= 17763,
+                virtualization_enabled: false,
+                elevated_verification_required: true,
+                detail: if dll_present {
+                    "vmcompute.dll found; HCS exports require feature and privilege verification"
+                        .to_string()
+                } else {
+                    "vmcompute.dll is unavailable".to_string()
+                },
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            HypervisorCapabilities {
+                kind: HypervisorKind::HostComputeSystem,
+                available: false,
+                host_version_supported: false,
+                virtualization_enabled: false,
+                elevated_verification_required: false,
+                detail: "Host Compute System is unavailable on this host".to_string(),
+            }
+        }
+    }
+
+    fn initialize(&mut self) -> Result<(), LifecycleError> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".to_string(),
+            ))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let capabilities = self.capabilities();
+            if !capabilities.host_version_supported {
+                return Err(LifecycleError::UnsupportedHost(
+                    "Windows build 17763 or newer is required".to_string(),
+                ));
+            }
+            if !capabilities.available {
+                return Err(LifecycleError::UnsupportedHost(
+                    "vmcompute.dll is unavailable".to_string(),
+                ));
+            }
+
+            use windows_sys::Win32::Foundation::FreeLibrary;
+            use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+            let mut dll_name = "vmcompute.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>();
+            let library = unsafe { LoadLibraryW(dll_name.as_mut_ptr()) };
+            if library.is_null() {
+                return Err(LifecycleError::UnsupportedHost(
+                    "could not load vmcompute.dll".to_string(),
+                ));
+            }
+
+            for symbol in [
+                "HcsCreateComputeSystem",
+                "HcsStartComputeSystem",
+                "HcsShutDownComputeSystem",
+                "HcsTerminateComputeSystem",
+                "HcsCloseComputeSystem",
+                "HcsWaitForOperationResult",
+            ] {
+                let Ok(name) = std::ffi::CString::new(symbol) else {
+                    unsafe { FreeLibrary(library) };
+                    return Err(LifecycleError::Initialization(
+                        "invalid HCS symbol name".to_string(),
+                    ));
+                };
+                if unsafe { get_proc_address(library, name.as_ptr()) }.is_none() {
+                    unsafe { FreeLibrary(library) };
+                    return Err(LifecycleError::UnsupportedHost(format!(
+                        "required HCS export {symbol} is unavailable"
+                    )));
+                }
+            }
+            unsafe { FreeLibrary(library) };
+            self.initialized = true;
+            Ok(())
+        }
+    }
+
+    fn create_vm(&mut self, _config: VmConfig) -> Result<VmState, LifecycleError> {
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        Err(LifecycleError::UnsupportedHost(
+            "HCS creation requires a complete Linux kernel, initramfs/root filesystem, virtual disk, and verified HCS JSON schema".to_string(),
+        ))
+    }
+
+    fn start_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+        let _ = name;
+        Err(LifecycleError::UnsupportedHost(
+            "HCS VM startup is unavailable until a verified Linux guest configuration is implemented"
+                .to_string(),
+        ))
+    }
+
+    fn stop_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+        let _ = name;
+        Err(LifecycleError::UnsupportedHost(
+            "HCS VM shutdown is unavailable until a verified Linux guest configuration is implemented"
+                .to_string(),
+        ))
+    }
+
+    fn status(&self, name: &str) -> Result<VmState, LifecycleError> {
+        let _ = name;
+        Ok(VmState::Deleted)
+    }
+
+    fn delete_vm(&mut self, name: &str) -> Result<(), LifecycleError> {
+        let _ = name;
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "windows")]
 unsafe fn get_proc_address(
     library: *mut std::ffi::c_void,
@@ -416,6 +570,25 @@ mod tests {
         let result = backend.initialize();
         if cfg!(target_os = "windows") {
             assert!(result.is_ok() || matches!(result, Err(LifecycleError::UnsupportedHost(_))));
+        } else {
+            assert!(matches!(result, Err(LifecycleError::UnsupportedHost(_))));
+        }
+        assert_ne!(backend.status("missing"), Ok(VmState::Running));
+    }
+
+    #[test]
+    fn hcs_probe_never_reports_a_running_guest() {
+        let mut backend = HostComputeSystemBackend::new();
+        let result = backend.initialize();
+        if cfg!(target_os = "windows") {
+            assert!(
+                result.is_ok()
+                    || matches!(
+                        result,
+                        Err(LifecycleError::UnsupportedHost(_))
+                            | Err(LifecycleError::PrivilegeRequired(_))
+                    )
+            );
         } else {
             assert!(matches!(result, Err(LifecycleError::UnsupportedHost(_))));
         }

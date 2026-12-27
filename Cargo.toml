@@ -3,6 +3,9 @@ members = [
     "crates/rux-core",
     "crates/rux-config",
     "crates/rux-hypervisor",
+    "crates/rux-kernel",
+    "crates/rux-distro",
+    "crates/rux-api",
     "crates/rux-platform-windows",
     "crates/rux-cli",
 ]

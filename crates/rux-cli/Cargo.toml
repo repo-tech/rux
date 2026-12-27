@@ -1,6 +1,6 @@
 [package]
 name = "rux-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,6 +17,9 @@ rux-config = { path = "../rux-config" }
 rux-core = { path = "../rux-core" }
 rux-platform-windows = { path = "../rux-platform-windows" }
 rux-hypervisor = { path = "../rux-hypervisor" }
+rux-distro = { path = "../rux-distro" }
+rux-kernel = { path = "../rux-kernel" }
+rux-api = { path = "../rux-api" }
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

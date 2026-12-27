@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- Repository, architecture, roadmap, and blocker audit for Phase 3.
+- HCS backend capability and required-export probing.
+- Kernel artifact metadata and SHA-256 verification.
+- Alpine, Debian, and Ubuntu distribution catalog entries.
+- Safe local distribution image path validation.
+- Versioned public API and OxenDock integration contract types.
+- `rux distro list`, `rux kernel verify`, and `rux api info` CLI diagnostics.
+
+### Blocked
+
+- Real Linux kernel boot remains blocked until an elevated/virtualization-enabled
+  Windows runner and verified kernel/root filesystem artifacts are available.
+- Docker Engine workloads require a real guest and are not implemented or mocked.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

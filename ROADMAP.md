@@ -29,5 +29,15 @@ Gate: clean build, CLI diagnostics, unit tests, and Windows CI. **Passed.**
 
 Real virtual processor execution and Linux boot remain Phase 3.
 
+## Phase 3: in progress
+
+- Repository audit and architecture documentation
+- HCS/WHP candidate validation
+- Kernel and distribution artifact foundations
+- Versioned public API and SDK contract
+- Real Linux boot: blocked pending elevated virtualization runner
+- Distribution lifecycle and guest command execution: pending
+- Docker guest workflows: pending
+
 Subsequent phases begin only after the current phase gate is met.
 

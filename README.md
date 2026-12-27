@@ -10,16 +10,21 @@ Rux is an independent, Rust-native Linux runtime and management project for Wind
 It uses supported Windows virtualization interfaces and does not wrap WSL, Docker,
 Podman, VirtualBox, VMware, or `wsl.exe`.
 
-**Current status:** Phase 2 virtualization foundation.
+**Current status:** Phase 3 Linux platform foundation, real Linux boot pending.
 
 - Portable `HypervisorBackend` lifecycle API
 - Deterministic mock backend
 - Windows Hypervisor Platform (WHP) discovery
 - Partial WHP partition create/setup/delete integration
+- HCS export and capability probing
+- Kernel SHA-256 artifact verification
+- Distribution catalog and local image path validation
+- Versioned integration API types
 - CLI backend diagnostics
 
-Virtual processors, Linux kernel boot, guest command execution, distributions,
-networking, and filesystem integration are not implemented yet.
+Virtual processors, Linux kernel boot, guest command execution, networking,
+filesystem integration, Docker Engine workloads, and distribution installation
+are not implemented or claimed yet.
 
 Rux is not WSL, WSL's frontend, Docker Desktop, a wrapper around `wsl.exe`, or a
 third-party VM launcher.

@@ -51,6 +51,7 @@ pub enum VmState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendKind {
     WindowsHypervisorPlatform,
+    HostComputeSystem,
     Mock,
 }
 
@@ -58,6 +59,7 @@ impl std::fmt::Display for BackendKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::WindowsHypervisorPlatform => formatter.write_str("windows-whp"),
+            Self::HostComputeSystem => formatter.write_str("windows-hcs"),
             Self::Mock => formatter.write_str("mock"),
         }
     }

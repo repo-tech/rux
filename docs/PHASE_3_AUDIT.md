@@ -1,0 +1,40 @@
+# Phase 3 Repository Audit
+
+## Repository state
+
+- Primary branch: `main`
+- Latest pre-Phase-3 commit: `3dd3355`
+- Existing release: `v0.2.0`
+- Existing CI: Linux portable and Windows jobs
+- Existing license: Apache-2.0
+
+## Existing completed functionality
+
+- Phase 1: Cargo workspace, CLI, configuration, Windows capability detection.
+- Phase 2: host-neutral `HypervisorBackend`, mock backend, WHP partition probe,
+  partial partition create/setup/delete, backend CLI commands.
+- Existing Windows platform support is not a Linux boot implementation.
+
+## Incomplete functionality
+
+The repository does not contain Linux kernel acquisition, initramfs setup,
+virtual disk management, virtual processor execution, guest command transport,
+distribution installation, persistent guest storage, Docker integration, or a
+real Linux boot test.
+
+## Phase 3 selected architecture
+
+- Retain the host-neutral `rux-hypervisor` trait.
+- Select HCS as the preferred real guest lifecycle candidate for Windows because
+  it provides compute-system lifecycle APIs and can create Linux VMs through
+  documented JSON configurations.
+- Retain WHP as a lower-level fallback and for future direct partition control.
+- Do not use WSL2 or Docker Desktop as Rux dependencies.
+- Docker Engine remains guest software and has no Rux runtime dependency.
+
+## Current machine blocker
+
+The development machine exposes `vmcompute.dll` and `WinHvPlatform.dll`, but
+feature state cannot be confirmed from a non-elevated process. Real Linux boot
+requires elevated or dedicated Windows virtualization access and verified
+kernel, initramfs, disk, HCS schema, and guest configuration artifacts.
