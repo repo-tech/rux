@@ -110,9 +110,9 @@ impl HypervisorBackend for WindowsHypervisorPlatformBackend {
     fn initialize(&mut self) -> Result<(), LifecycleError> {
         #[cfg(not(target_os = "windows"))]
         {
-            return Err(LifecycleError::UnsupportedHost(
+            Err(LifecycleError::UnsupportedHost(
                 "Windows Hypervisor Platform requires Windows".to_string(),
-            ));
+            ))
         }
         #[cfg(target_os = "windows")]
         {
@@ -144,9 +144,9 @@ impl HypervisorBackend for WindowsHypervisorPlatformBackend {
 
         #[cfg(not(target_os = "windows"))]
         {
-            return Err(LifecycleError::UnsupportedHost(
+            Err(LifecycleError::UnsupportedHost(
                 "Windows Hypervisor Platform requires Windows".to_string(),
-            ));
+            ))
         }
         #[cfg(target_os = "windows")]
         {

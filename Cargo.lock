@@ -250,7 +250,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rux-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -266,36 +266,32 @@ dependencies = [
 
 [[package]]
 name = "rux-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
- "serde_json",
  "thiserror",
  "toml",
 ]
 
 [[package]]
 name = "rux-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
- "serde_json",
  "thiserror",
 ]
 
 [[package]]
 name = "rux-hypervisor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "rux-core",
  "serde",
- "serde_json",
  "thiserror",
 ]
 
 [[package]]
 name = "rux-platform-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rux-core",
  "rux-hypervisor",
