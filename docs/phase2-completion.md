@@ -91,8 +91,9 @@ No performance claim is made. Capture scripts preserve machine-readable evidence
 
 ## 9. Git
 
-- Commit hashes: to be recorded after final commits.
-- Push status: to be recorded after push verification.
+- Implementation commit: `36ec80e`
+- Branch: `main`
+- Push status: pending final push verification.
 
 ## 10. Next phase
 
