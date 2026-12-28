@@ -68,6 +68,7 @@ pub(super) fn build_compute_system_configuration(
         .map_err(|error| LifecycleError::InvalidConfiguration(error.to_string()))
 }
 
+#[cfg(target_os = "windows")]
 pub(super) fn validate_boot_disk(path: &Path) -> Result<PathBuf, LifecycleError> {
     if !path.is_file() {
         return Err(LifecycleError::InvalidConfiguration(format!(
