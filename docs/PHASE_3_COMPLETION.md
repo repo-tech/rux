@@ -2,9 +2,9 @@
 
 ## Status
 
-**PARTIAL / BLOCKED.** The repository now contains the infrastructure needed for
-the next boot implementation, but the acceptance criterion for real Linux boot
-was not demonstrated on this machine.
+**PARTIAL / BLOCKED.** The Windows HCS backend now implements VM lifecycle
+operations for a caller-supplied VHDX, but no real Linux guest boot has been
+demonstrated.
 
 ## Git and CI
 
@@ -19,6 +19,10 @@ was not demonstrated on this machine.
 
 - Repository, architecture, and capability audit.
 - HCS backend discovery and required-export probing.
+- HCS create, start, shutdown, status, and delete calls using the documented
+  UEFI/SCSI VHDX configuration.
+- Per-VM boot-disk access grants, with revocation on shutdown, deletion, and
+  failed creation cleanup.
 - WHP and HCS remain separate behind `HypervisorBackend`.
 - Kernel artifact metadata and SHA-256 verification.
 - Alpine, Debian, and Ubuntu catalog entries.
@@ -36,12 +40,22 @@ was not demonstrated on this machine.
 
 - Windows GNU workspace check: passed
 - Windows GNU workspace tests: passed
-- 13 unit tests passed; 1 real WHP test ignored
+- 16 unit tests passed; 1 real WHP test ignored
 - Strict Windows GNU Clippy: passed
 - Release CLI build: passed
 - Real kernel boot test: not executable
 - Real distribution install test: blocked
 - Docker guest workload test: blocked
+
+## Current HCS lifecycle follow-up
+
+- Local `cargo fmt --all`, Windows GNU workspace tests, and strict Clippy passed
+  after adding the supplied-VHDX HCS lifecycle.
+- The test run reported 16 passed and 1 ignored test. The GNU linker emitted
+  `.drectve` warnings; tests and Clippy still completed successfully.
+- The local `computecore.dll` export table contains the HCS lifecycle and
+  VM-access grant/revoke APIs.
+- These checks do not create an HCS VM or prove the supplied disk can boot.
 
 ## Benchmarks
 
@@ -60,12 +74,14 @@ All Phase 3 Linux boot and WSL2 comparison metrics are `BLOCKED` or
 - Acquire and verify an upstream Linux kernel.
 - Acquire and verify initramfs and distribution root filesystems.
 - Build persistent virtual disks.
-- Configure HCS VM JSON or WHP partition properties.
+- Provision a verified, bootable Linux VHDX; Rux currently accepts one but does
+  not build or download it.
 - Configure virtual processors and memory.
 - Implement guest readiness and command execution.
 - Implement distribution lifecycle persistence.
 - Implement filesystem and network integration.
 - Add Docker guest detection and optional workload tests.
+- Make HCS VM ownership and lifecycle persistent across CLI/process restarts.
 
 ## Next milestone
 

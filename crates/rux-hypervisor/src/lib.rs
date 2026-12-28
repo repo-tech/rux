@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -7,6 +8,8 @@ pub struct VmConfig {
     pub name: String,
     pub cpus: u32,
     pub memory_mb: u32,
+    #[serde(default)]
+    pub boot_disk_path: Option<PathBuf>,
 }
 
 impl VmConfig {
@@ -258,6 +261,7 @@ mod tests {
             name: "test-vm".to_string(),
             cpus: 2,
             memory_mb: 2048,
+            boot_disk_path: None,
         }
     }
 

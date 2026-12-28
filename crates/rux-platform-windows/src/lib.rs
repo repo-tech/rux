@@ -3,6 +3,7 @@ use rux_hypervisor::{
     BackendCapabilities as HypervisorCapabilities, BackendKind as HypervisorKind,
     HypervisorBackend, LifecycleError, VmConfig, VmState,
 };
+mod hcs_vm;
 
 pub struct WindowsPlatform;
 
@@ -15,6 +16,8 @@ pub struct WindowsHypervisorPlatformBackend {
 
 pub struct HostComputeSystemBackend {
     initialized: bool,
+    #[cfg(target_os = "windows")]
+    hcs: Option<hcs_vm::HcsVmBackend>,
 }
 
 impl Default for HostComputeSystemBackend {
@@ -25,7 +28,11 @@ impl Default for HostComputeSystemBackend {
 
 impl HostComputeSystemBackend {
     pub fn new() -> Self {
-        Self { initialized: false }
+        Self {
+            initialized: false,
+            #[cfg(target_os = "windows")]
+            hcs: None,
+        }
     }
 }
 
@@ -403,91 +410,113 @@ impl HypervisorBackend for HostComputeSystemBackend {
                     "computecore.dll is unavailable".to_string(),
                 ));
             }
-
-            use windows_sys::Win32::Foundation::FreeLibrary;
-            use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
-            let mut dll_name = "computecore.dll"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect::<Vec<u16>>();
-            let library = unsafe { LoadLibraryW(dll_name.as_mut_ptr()) };
-            if library.is_null() {
-                return Err(LifecycleError::UnsupportedHost(
-                    "could not load computecore.dll".to_string(),
-                ));
+            if self.initialized {
+                return Ok(());
             }
-
-            for symbol in [
-                "HcsCreateComputeSystem",
-                "HcsStartComputeSystem",
-                "HcsShutDownComputeSystem",
-                "HcsTerminateComputeSystem",
-                "HcsCloseComputeSystem",
-                "HcsWaitForOperationResult",
-            ] {
-                let Ok(name) = std::ffi::CString::new(symbol) else {
-                    unsafe { FreeLibrary(library) };
-                    return Err(LifecycleError::Initialization(
-                        "invalid HCS symbol name".to_string(),
-                    ));
-                };
-                if unsafe { get_proc_address(library, name.as_ptr()) }.is_none() {
-                    unsafe { FreeLibrary(library) };
-                    return Err(LifecycleError::UnsupportedHost(format!(
-                        "required computecore.dll export {symbol} is unavailable"
-                    )));
-                }
-            }
-            unsafe { FreeLibrary(library) };
+            self.hcs = Some(hcs_vm::HcsVmBackend::load()?);
             self.initialized = true;
             Ok(())
         }
     }
 
-    fn create_vm(&mut self, _config: VmConfig) -> Result<VmState, LifecycleError> {
+    fn create_vm(&mut self, config: VmConfig) -> Result<VmState, LifecycleError> {
         if !self.initialized {
             return Err(LifecycleError::NotInitialized);
         }
-        Err(LifecycleError::NotImplemented(
-            "HCS Linux guest creation requires verified kernel, initramfs, storage, and compute-system configuration"
-                .to_string(),
-        ))
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .create(config)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = config;
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
     }
 
     fn start_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
         if !self.initialized {
             return Err(LifecycleError::NotInitialized);
         }
-        Err(LifecycleError::NotImplemented(format!(
-            "HCS VM startup for '{name}' is not implemented"
-        )))
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .start(name)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
     }
 
     fn stop_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
         if !self.initialized {
             return Err(LifecycleError::NotInitialized);
         }
-        Err(LifecycleError::NotImplemented(format!(
-            "HCS VM shutdown for '{name}' is not implemented"
-        )))
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .stop(name)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
     }
 
     fn status(&self, name: &str) -> Result<VmState, LifecycleError> {
         if !self.initialized {
             return Err(LifecycleError::NotInitialized);
         }
-        Err(LifecycleError::NotImplemented(format!(
-            "HCS VM status for '{name}' is not implemented"
-        )))
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_ref()
+                .ok_or(LifecycleError::NotInitialized)?
+                .status(name)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
     }
 
     fn delete_vm(&mut self, name: &str) -> Result<(), LifecycleError> {
         if !self.initialized {
             return Err(LifecycleError::NotInitialized);
         }
-        Err(LifecycleError::NotImplemented(format!(
-            "HCS VM deletion for '{name}' is not implemented"
-        )))
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .delete(name)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
     }
 }
 
@@ -606,33 +635,45 @@ mod tests {
     #[test]
     fn hcs_lifecycle_never_claims_an_unmanaged_vm_succeeded() {
         let mut backend = HostComputeSystemBackend::new();
-        backend.initialized = true;
-        let config = VmConfig {
-            name: "test-vm".into(),
-            cpus: 1,
-            memory_mb: 128,
-        };
-
-        assert!(matches!(
-            backend.create_vm(config),
-            Err(LifecycleError::NotImplemented(_))
-        ));
-        assert!(matches!(
-            backend.start_vm("test-vm"),
-            Err(LifecycleError::NotImplemented(_))
-        ));
-        assert!(matches!(
-            backend.stop_vm("test-vm"),
-            Err(LifecycleError::NotImplemented(_))
-        ));
         assert!(matches!(
             backend.status("test-vm"),
-            Err(LifecycleError::NotImplemented(_))
+            Err(LifecycleError::NotInitialized)
         ));
         assert!(matches!(
             backend.delete_vm("test-vm"),
-            Err(LifecycleError::NotImplemented(_))
+            Err(LifecycleError::NotInitialized)
         ));
+        #[cfg(target_os = "windows")]
+        {
+            backend
+                .initialize()
+                .expect("Windows CI must load the required HCS client exports");
+            assert!(matches!(
+                backend.status("test-vm"),
+                Err(LifecycleError::NotFound(_))
+            ));
+            assert!(matches!(
+                backend.start_vm("test-vm"),
+                Err(LifecycleError::NotFound(_))
+            ));
+            assert!(matches!(
+                backend.stop_vm("test-vm"),
+                Err(LifecycleError::NotFound(_))
+            ));
+            assert!(matches!(
+                backend.delete_vm("test-vm"),
+                Err(LifecycleError::NotFound(_))
+            ));
+            assert!(matches!(
+                backend.create_vm(VmConfig {
+                    name: "test-vm".into(),
+                    cpus: 1,
+                    memory_mb: 128,
+                    boot_disk_path: None,
+                }),
+                Err(LifecycleError::InvalidConfiguration(_))
+            ));
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -645,6 +686,7 @@ mod tests {
             name: "rux-phase2-test".to_string(),
             cpus: 1,
             memory_mb: 128,
+            boot_disk_path: None,
         };
         let state = backend.create_vm(config).unwrap();
         assert_eq!(state, VmState::Created);
