@@ -26,8 +26,9 @@
   (CI run `52304693649`, commit `d5ede1d`).
 - [x] Pass hosted Windows CI for the HCS lifecycle branch (CI run
   `52304693649`, commit `d5ede1d`).
+- [x] Pass hosted Windows and Linux CI for the unknown-state diagnostics fix
+  (CI run `52311092080`, commit `a461e9f`).
 - [ ] Boot a verified Linux VHDX on a virtualization-enabled Windows runner.
-- [ ] Pass hosted Windows and Linux CI for the unknown-state diagnostics fix.
 
 ## Windows host evidence
 
