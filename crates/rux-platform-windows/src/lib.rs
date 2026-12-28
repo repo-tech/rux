@@ -258,9 +258,8 @@ impl HypervisorBackend for WindowsHypervisorPlatformBackend {
         if config.name != name {
             return Err(LifecycleError::NotFound(name.to_string()));
         }
-        Err(LifecycleError::UnsupportedHost(
-            "real WHP execution requires virtual processor setup and kernel boot; this remains in Phase 3"
-                .to_string(),
+        Err(LifecycleError::NotImplemented(
+            "WHP virtual processor setup and kernel boot are not implemented".to_string(),
         ))
     }
 
@@ -271,9 +270,8 @@ impl HypervisorBackend for WindowsHypervisorPlatformBackend {
         if config.name != name {
             return Err(LifecycleError::NotFound(name.to_string()));
         }
-        Err(LifecycleError::UnsupportedHost(
-            "real WHP shutdown requires the running-VM lifecycle; this remains in Phase 3"
-                .to_string(),
+        Err(LifecycleError::NotImplemented(
+            "WHP running-VM shutdown is not implemented".to_string(),
         ))
     }
 
@@ -450,35 +448,46 @@ impl HypervisorBackend for HostComputeSystemBackend {
         if !self.initialized {
             return Err(LifecycleError::NotInitialized);
         }
-        Err(LifecycleError::UnsupportedHost(
-            "HCS creation requires a complete Linux kernel, initramfs/root filesystem, virtual disk, and verified HCS JSON schema".to_string(),
+        Err(LifecycleError::NotImplemented(
+            "HCS Linux guest creation requires verified kernel, initramfs, storage, and compute-system configuration"
+                .to_string(),
         ))
     }
 
     fn start_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
-        let _ = name;
-        Err(LifecycleError::UnsupportedHost(
-            "HCS VM startup is unavailable until a verified Linux guest configuration is implemented"
-                .to_string(),
-        ))
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        Err(LifecycleError::NotImplemented(format!(
+            "HCS VM startup for '{name}' is not implemented"
+        )))
     }
 
     fn stop_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
-        let _ = name;
-        Err(LifecycleError::UnsupportedHost(
-            "HCS VM shutdown is unavailable until a verified Linux guest configuration is implemented"
-                .to_string(),
-        ))
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        Err(LifecycleError::NotImplemented(format!(
+            "HCS VM shutdown for '{name}' is not implemented"
+        )))
     }
 
     fn status(&self, name: &str) -> Result<VmState, LifecycleError> {
-        let _ = name;
-        Ok(VmState::Deleted)
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        Err(LifecycleError::NotImplemented(format!(
+            "HCS VM status for '{name}' is not implemented"
+        )))
     }
 
     fn delete_vm(&mut self, name: &str) -> Result<(), LifecycleError> {
-        let _ = name;
-        Ok(())
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        Err(LifecycleError::NotImplemented(format!(
+            "HCS VM deletion for '{name}' is not implemented"
+        )))
     }
 }
 
@@ -569,9 +578,9 @@ mod tests {
         let mut backend = WindowsHypervisorPlatformBackend::new();
         let result = backend.initialize();
         if cfg!(target_os = "windows") {
-            assert!(result.is_ok() || matches!(result, Err(LifecycleError::UnsupportedHost(_))));
+            assert!(result.is_ok() || matches!(&result, Err(LifecycleError::UnsupportedHost(_))));
         } else {
-            assert!(matches!(result, Err(LifecycleError::UnsupportedHost(_))));
+            assert!(matches!(&result, Err(LifecycleError::UnsupportedHost(_))));
         }
         assert_ne!(backend.status("missing"), Ok(VmState::Running));
     }
@@ -584,15 +593,46 @@ mod tests {
             assert!(
                 result.is_ok()
                     || matches!(
-                        result,
+                        &result,
                         Err(LifecycleError::UnsupportedHost(_))
                             | Err(LifecycleError::PrivilegeRequired(_))
                     )
             );
         } else {
-            assert!(matches!(result, Err(LifecycleError::UnsupportedHost(_))));
+            assert!(matches!(&result, Err(LifecycleError::UnsupportedHost(_))));
         }
-        assert_ne!(backend.status("missing"), Ok(VmState::Running));
+    }
+
+    #[test]
+    fn hcs_lifecycle_never_claims_an_unmanaged_vm_succeeded() {
+        let mut backend = HostComputeSystemBackend::new();
+        backend.initialized = true;
+        let config = VmConfig {
+            name: "test-vm".into(),
+            cpus: 1,
+            memory_mb: 128,
+        };
+
+        assert!(matches!(
+            backend.create_vm(config),
+            Err(LifecycleError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            backend.start_vm("test-vm"),
+            Err(LifecycleError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            backend.stop_vm("test-vm"),
+            Err(LifecycleError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            backend.status("test-vm"),
+            Err(LifecycleError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            backend.delete_vm("test-vm"),
+            Err(LifecycleError::NotImplemented(_))
+        ));
     }
 
     #[cfg(target_os = "windows")]

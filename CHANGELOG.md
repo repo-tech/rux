@@ -40,6 +40,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- HCS and WHP lifecycle calls report unimplemented guest operations instead of
+  claiming an HCS VM is deleted or that cleanup succeeded.
+
 - Initialized the Rust workspace and CLI foundation.
 - Added Windows capability diagnostics and configuration handling.
 - Added Phase 0 architecture and benchmark documentation.
