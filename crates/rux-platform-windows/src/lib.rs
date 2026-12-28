@@ -3,6 +3,7 @@ use rux_hypervisor::{
     BackendCapabilities as HypervisorCapabilities, BackendKind as HypervisorKind,
     HypervisorBackend, LifecycleError, VmConfig, VmState,
 };
+#[cfg(any(target_os = "windows", test))]
 mod hcs_vm;
 
 pub struct WindowsPlatform;
