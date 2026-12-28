@@ -97,6 +97,8 @@ pub enum LifecycleError {
     PrivilegeRequired(String),
     #[error("backend initialization failed: {0}")]
     Initialization(String),
+    #[error("feature is not implemented: {0}")]
+    NotImplemented(String),
     #[error("VM operation failed: {0}")]
     Operation(String),
     #[error("resource cleanup failed: {0}")]
