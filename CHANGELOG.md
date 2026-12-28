@@ -44,6 +44,8 @@
 
 - HCS and WHP lifecycle calls report unimplemented guest operations instead of
   claiming an HCS VM is deleted or that cleanup succeeded.
+- HCS capability probing loads its client APIs from `computecore.dll` instead
+  of probing the service module `vmcompute.dll`.
 
 - Initialized the Rust workspace and CLI foundation.
 - Added Windows capability diagnostics and configuration handling.

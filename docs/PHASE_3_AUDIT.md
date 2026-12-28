@@ -34,7 +34,9 @@ real Linux boot test.
 
 ## Current machine blocker
 
-The development machine exposes `vmcompute.dll` and `WinHvPlatform.dll`, but
-feature state cannot be confirmed from a non-elevated process. Real Linux boot
-requires elevated or dedicated Windows virtualization access and verified
+The development machine exposes `computecore.dll`, `vmcompute.dll`, and
+`WinHvPlatform.dll`. HCS client APIs are provided by `computecore.dll`;
+`vmcompute.dll` is the service module and does not expose the complete client
+API. Feature state cannot be confirmed from a non-elevated process. Real Linux
+boot requires elevated or dedicated Windows virtualization access and verified
 kernel, initramfs, disk, HCS schema, and guest configuration artifacts.

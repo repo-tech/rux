@@ -354,7 +354,7 @@ impl HypervisorBackend for HostComputeSystemBackend {
                 std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
             let dll_present = std::path::Path::new(&system_root)
                 .join("System32")
-                .join("vmcompute.dll")
+                .join("computecore.dll")
                 .is_file();
             HypervisorCapabilities {
                 kind: HypervisorKind::HostComputeSystem,
@@ -363,10 +363,10 @@ impl HypervisorBackend for HostComputeSystemBackend {
                 virtualization_enabled: false,
                 elevated_verification_required: true,
                 detail: if dll_present {
-                    "vmcompute.dll found; HCS exports require feature and privilege verification"
+                    "computecore.dll found; HCS exports require feature and privilege verification"
                         .to_string()
                 } else {
-                    "vmcompute.dll is unavailable".to_string()
+                    "computecore.dll is unavailable".to_string()
                 },
             }
         }
@@ -400,20 +400,20 @@ impl HypervisorBackend for HostComputeSystemBackend {
             }
             if !capabilities.available {
                 return Err(LifecycleError::UnsupportedHost(
-                    "vmcompute.dll is unavailable".to_string(),
+                    "computecore.dll is unavailable".to_string(),
                 ));
             }
 
             use windows_sys::Win32::Foundation::FreeLibrary;
             use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
-            let mut dll_name = "vmcompute.dll"
+            let mut dll_name = "computecore.dll"
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect::<Vec<u16>>();
             let library = unsafe { LoadLibraryW(dll_name.as_mut_ptr()) };
             if library.is_null() {
                 return Err(LifecycleError::UnsupportedHost(
-                    "could not load vmcompute.dll".to_string(),
+                    "could not load computecore.dll".to_string(),
                 ));
             }
 
@@ -434,7 +434,7 @@ impl HypervisorBackend for HostComputeSystemBackend {
                 if unsafe { get_proc_address(library, name.as_ptr()) }.is_none() {
                     unsafe { FreeLibrary(library) };
                     return Err(LifecycleError::UnsupportedHost(format!(
-                        "required HCS export {symbol} is unavailable"
+                        "required computecore.dll export {symbol} is unavailable"
                     )));
                 }
             }
