@@ -40,3 +40,17 @@ The development machine exposes `computecore.dll`, `vmcompute.dll`, and
 API. Feature state cannot be confirmed from a non-elevated process. Real Linux
 boot requires elevated or dedicated Windows virtualization access and verified
 kernel, initramfs, disk, HCS schema, and guest configuration artifacts.
+
+## HCS lifecycle implementation status
+
+The Windows backend now uses the HCS client API in `computecore.dll` to create,
+start, shut down, report process-local status for, and delete compute systems
+from a supplied bootable VHDX. It grants the VM access to that disk before
+creation and revokes that access after shutdown/deletion and on handled create
+failures. The required grant/revoke exports are present in this machine's
+`computecore.dll`.
+
+This is not evidence that the disk is bootable or that a Linux guest started.
+Rux does not yet provision a kernel, initramfs, root filesystem, persistent
+service, guest readiness channel, guest command API, networking, or Docker
+Engine. VM handles/state are in-process and are lost when the backend exits.

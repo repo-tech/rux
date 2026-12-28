@@ -1,0 +1,669 @@
+use rux_hypervisor::{LifecycleError, VmConfig};
+use std::path::{Path, PathBuf};
+
+pub(super) fn build_compute_system_configuration(
+    config: &VmConfig,
+) -> Result<String, LifecycleError> {
+    config.validate()?;
+    let disk_path = config
+        .boot_disk_path
+        .as_ref()
+        .ok_or_else(|| {
+            LifecycleError::InvalidConfiguration(
+                "HCS Linux VMs require a bootable VHDX in boot_disk_path".into(),
+            )
+        })?
+        .to_str()
+        .ok_or_else(|| {
+            LifecycleError::InvalidConfiguration("HCS boot disk path must be valid Unicode".into())
+        })?;
+    if !Path::new(disk_path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"))
+    {
+        return Err(LifecycleError::InvalidConfiguration(
+            "HCS boot disk must use the .vhdx format".into(),
+        ));
+    }
+
+    let document = serde_json::json!({
+        "SchemaVersion": { "Major": 2, "Minor": 1 },
+        "Owner": "Rux",
+        "ShouldTerminateOnLastHandleClosed": true,
+        "VirtualMachine": {
+            "Chipset": {
+                "Uefi": {
+                    "BootThis": {
+                        "DevicePath": "Primary disk",
+                        "DiskNumber": 0,
+                        "DeviceType": "ScsiDrive"
+                    }
+                }
+            },
+            "ComputeTopology": {
+                "Memory": {
+                    "Backing": "Virtual",
+                    "SizeInMB": config.memory_mb
+                },
+                "Processor": {
+                    "Count": config.cpus
+                }
+            },
+            "Devices": {
+                "Scsi": {
+                    "Primary disk": {
+                        "Attachments": {
+                            "0": {
+                                "Type": "VirtualDisk",
+                                "Path": disk_path
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    serde_json::to_string(&document)
+        .map_err(|error| LifecycleError::InvalidConfiguration(error.to_string()))
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn validate_boot_disk(path: &Path) -> Result<PathBuf, LifecycleError> {
+    if !path.is_file() {
+        return Err(LifecycleError::InvalidConfiguration(format!(
+            "HCS boot disk does not exist or is not a file: {}",
+            path.display()
+        )));
+    }
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"))
+    {
+        return Err(LifecycleError::InvalidConfiguration(
+            "HCS boot disk must use the .vhdx format".into(),
+        ));
+    }
+    path.canonicalize().map_err(|error| {
+        LifecycleError::InvalidConfiguration(format!(
+            "could not resolve HCS boot disk {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(target_os = "windows")]
+mod native {
+    use super::{build_compute_system_configuration, validate_boot_disk};
+    use rux_hypervisor::{LifecycleError, VmConfig, VmState};
+    use std::collections::BTreeMap;
+    use std::ffi::{c_void, CString};
+
+    type HcsHandle = *mut c_void;
+    type HcsProcedure = unsafe extern "system" fn() -> isize;
+    type CreateOperation = unsafe extern "system" fn(*mut c_void, *const c_void) -> HcsHandle;
+    type CloseOperation = unsafe extern "system" fn(HcsHandle);
+    type CreateComputeSystem = unsafe extern "system" fn(
+        *const u16,
+        *const u16,
+        HcsHandle,
+        *const c_void,
+        *mut HcsHandle,
+    ) -> i32;
+    type ComputeSystemOperation =
+        unsafe extern "system" fn(HcsHandle, HcsHandle, *const u16) -> i32;
+    type WaitForOperation = unsafe extern "system" fn(HcsHandle, u32, *mut *mut u16) -> i32;
+    type CloseComputeSystem = unsafe extern "system" fn(HcsHandle);
+    type VmFileAccess = unsafe extern "system" fn(*const u16, *const u16) -> i32;
+
+    const OPERATION_TIMEOUT_MS: u32 = 120_000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    struct HcsApi {
+        library: usize,
+        create_operation: CreateOperation,
+        close_operation: CloseOperation,
+        create_compute_system: CreateComputeSystem,
+        start_compute_system: ComputeSystemOperation,
+        shutdown_compute_system: ComputeSystemOperation,
+        terminate_compute_system: ComputeSystemOperation,
+        wait_for_operation: WaitForOperation,
+        close_compute_system: CloseComputeSystem,
+        grant_vm_access: VmFileAccess,
+        revoke_vm_access: VmFileAccess,
+    }
+
+    impl HcsApi {
+        fn load() -> Result<Self, LifecycleError> {
+            use windows_sys::Win32::Foundation::FreeLibrary;
+            use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+            let mut dll_name = "computecore.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>();
+            let library = unsafe { LoadLibraryW(dll_name.as_mut_ptr()) };
+            if library.is_null() {
+                return Err(LifecycleError::UnsupportedHost(
+                    "could not load computecore.dll".into(),
+                ));
+            }
+
+            let load = |name: &str| -> Result<HcsProcedure, LifecycleError> {
+                let name = CString::new(name).map_err(|_| {
+                    LifecycleError::Initialization("invalid HCS symbol name".into())
+                })?;
+                unsafe { super::super::get_proc_address(library, name.as_ptr()) }.ok_or_else(|| {
+                    LifecycleError::UnsupportedHost(format!(
+                        "required computecore.dll export {} is unavailable",
+                        name.to_string_lossy()
+                    ))
+                })
+            };
+
+            let loaded = (|| {
+                Ok(Self {
+                    library: library as usize,
+                    create_operation: unsafe {
+                        std::mem::transmute::<HcsProcedure, CreateOperation>(load(
+                            "HcsCreateOperation",
+                        )?)
+                    },
+                    close_operation: unsafe {
+                        std::mem::transmute::<HcsProcedure, CloseOperation>(load(
+                            "HcsCloseOperation",
+                        )?)
+                    },
+                    create_compute_system: unsafe {
+                        std::mem::transmute::<HcsProcedure, CreateComputeSystem>(load(
+                            "HcsCreateComputeSystem",
+                        )?)
+                    },
+                    start_compute_system: unsafe {
+                        std::mem::transmute::<HcsProcedure, ComputeSystemOperation>(load(
+                            "HcsStartComputeSystem",
+                        )?)
+                    },
+                    shutdown_compute_system: unsafe {
+                        std::mem::transmute::<HcsProcedure, ComputeSystemOperation>(load(
+                            "HcsShutDownComputeSystem",
+                        )?)
+                    },
+                    terminate_compute_system: unsafe {
+                        std::mem::transmute::<HcsProcedure, ComputeSystemOperation>(load(
+                            "HcsTerminateComputeSystem",
+                        )?)
+                    },
+                    wait_for_operation: unsafe {
+                        std::mem::transmute::<HcsProcedure, WaitForOperation>(load(
+                            "HcsWaitForOperationResult",
+                        )?)
+                    },
+                    close_compute_system: unsafe {
+                        std::mem::transmute::<HcsProcedure, CloseComputeSystem>(load(
+                            "HcsCloseComputeSystem",
+                        )?)
+                    },
+                    grant_vm_access: unsafe {
+                        std::mem::transmute::<HcsProcedure, VmFileAccess>(load("HcsGrantVmAccess")?)
+                    },
+                    revoke_vm_access: unsafe {
+                        std::mem::transmute::<HcsProcedure, VmFileAccess>(load(
+                            "HcsRevokeVmAccess",
+                        )?)
+                    },
+                })
+            })();
+
+            if loaded.is_err() {
+                unsafe { FreeLibrary(library) };
+            }
+            loaded
+        }
+
+        fn new_operation(&self) -> Result<HcsHandle, LifecycleError> {
+            let operation =
+                unsafe { (self.create_operation)(std::ptr::null_mut(), std::ptr::null()) };
+            if operation.is_null() {
+                Err(LifecycleError::Initialization(
+                    "HcsCreateOperation returned a null handle".into(),
+                ))
+            } else {
+                Ok(operation)
+            }
+        }
+
+        fn wait(&self, operation: HcsHandle, action: &str) -> Result<(), LifecycleError> {
+            let mut result_document = std::ptr::null_mut();
+            let result = unsafe {
+                (self.wait_for_operation)(operation, OPERATION_TIMEOUT_MS, &mut result_document)
+            };
+            let details = unsafe { read_result_document(result_document) };
+            if !result_document.is_null() {
+                unsafe {
+                    LocalFree(result_document.cast());
+                }
+            }
+            unsafe {
+                (self.close_operation)(operation);
+            }
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(hcs_error(action, result, &details))
+            }
+        }
+
+        fn create_system(&self, config: &VmConfig) -> Result<HcsHandle, LifecycleError> {
+            let disk_path = config.boot_disk_path.as_ref().ok_or_else(|| {
+                LifecycleError::InvalidConfiguration("HCS Linux VMs require a bootable VHDX".into())
+            })?;
+            let canonical_disk = validate_boot_disk(disk_path)?;
+            let mut resolved_config = config.clone();
+            resolved_config.boot_disk_path = Some(canonical_disk.clone());
+            let document = build_compute_system_configuration(&resolved_config)?;
+            let id = wide(&config.name);
+            let disk_path = wide(canonical_disk.to_str().ok_or_else(|| {
+                LifecycleError::InvalidConfiguration(
+                    "HCS boot disk path must be valid Unicode".into(),
+                )
+            })?);
+            let grant_result = unsafe { (self.grant_vm_access)(id.as_ptr(), disk_path.as_ptr()) };
+            if grant_result != 0 {
+                return Err(hcs_error("HcsGrantVmAccess", grant_result, ""));
+            }
+            let document = wide(&document);
+            let operation = match self.new_operation() {
+                Ok(operation) => operation,
+                Err(error) => return Err(self.revoke_after_failure(&id, &disk_path, error)),
+            };
+            let mut system = std::ptr::null_mut();
+            let create_result = unsafe {
+                (self.create_compute_system)(
+                    id.as_ptr(),
+                    document.as_ptr(),
+                    operation,
+                    std::ptr::null(),
+                    &mut system,
+                )
+            };
+            if create_result != 0 {
+                let cleanup = if system.is_null() {
+                    Ok(())
+                } else {
+                    self.run_system_operation(
+                        system,
+                        "HcsTerminateComputeSystem after failed creation",
+                        self.terminate_compute_system,
+                    )
+                };
+                if !system.is_null() {
+                    unsafe {
+                        (self.close_compute_system)(system);
+                    }
+                }
+                unsafe {
+                    (self.close_operation)(operation);
+                }
+                let error = with_cleanup(
+                    hcs_error("HcsCreateComputeSystem", create_result, ""),
+                    cleanup,
+                );
+                return Err(self.revoke_after_failure(&id, &disk_path, error));
+            }
+            if system.is_null() {
+                unsafe {
+                    (self.close_operation)(operation);
+                }
+                let error = LifecycleError::Operation(
+                    "HcsCreateComputeSystem returned a null system handle".into(),
+                );
+                return Err(self.revoke_after_failure(&id, &disk_path, error));
+            }
+            if let Err(error) = self.wait(operation, "HcsCreateComputeSystem") {
+                let error = with_cleanup(
+                    error,
+                    self.run_system_operation(
+                        system,
+                        "HcsTerminateComputeSystem after incomplete creation",
+                        self.terminate_compute_system,
+                    ),
+                );
+                unsafe {
+                    (self.close_compute_system)(system);
+                }
+                return Err(self.revoke_after_failure(&id, &disk_path, error));
+            }
+            Ok(system)
+        }
+
+        fn revoke_after_failure(
+            &self,
+            id: &[u16],
+            disk_path: &[u16],
+            error: LifecycleError,
+        ) -> LifecycleError {
+            with_cleanup(error, self.revoke_access(id, disk_path))
+        }
+
+        fn revoke_access(&self, id: &[u16], disk_path: &[u16]) -> Result<(), LifecycleError> {
+            let result = unsafe { (self.revoke_vm_access)(id.as_ptr(), disk_path.as_ptr()) };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(LifecycleError::Cleanup(format!(
+                    "HcsRevokeVmAccess failed with HRESULT 0x{:08X}",
+                    result as u32
+                )))
+            }
+        }
+
+        fn run_system_operation(
+            &self,
+            system: HcsHandle,
+            action: &str,
+            operation_fn: ComputeSystemOperation,
+        ) -> Result<(), LifecycleError> {
+            let operation = self.new_operation()?;
+            let result = unsafe { operation_fn(system, operation, std::ptr::null()) };
+            if result != 0 {
+                unsafe {
+                    (self.close_operation)(operation);
+                }
+                return Err(hcs_error(action, result, ""));
+            }
+            self.wait(operation, action)
+        }
+    }
+
+    impl Drop for HcsApi {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::FreeLibrary;
+            unsafe {
+                FreeLibrary(self.library as *mut c_void);
+            }
+        }
+    }
+
+    struct VmEntry {
+        config: VmConfig,
+        system: Option<usize>,
+        granted_access: bool,
+        state: VmState,
+    }
+
+    pub(crate) struct HcsVmBackend {
+        api: HcsApi,
+        systems: BTreeMap<String, VmEntry>,
+    }
+
+    impl HcsVmBackend {
+        pub(crate) fn load() -> Result<Self, LifecycleError> {
+            Ok(Self {
+                api: HcsApi::load()?,
+                systems: BTreeMap::new(),
+            })
+        }
+
+        pub(crate) fn create(&mut self, config: VmConfig) -> Result<VmState, LifecycleError> {
+            let mut config = config;
+            config.validate()?;
+            let boot_disk_path = config.boot_disk_path.as_ref().ok_or_else(|| {
+                LifecycleError::InvalidConfiguration("HCS Linux VMs require a bootable VHDX".into())
+            })?;
+            config.boot_disk_path = Some(validate_boot_disk(boot_disk_path)?);
+            if self.systems.contains_key(&config.name) {
+                return Err(LifecycleError::AlreadyExists(config.name));
+            }
+            let system = self.api.create_system(&config)?;
+            self.systems.insert(
+                config.name.clone(),
+                VmEntry {
+                    config,
+                    system: Some(system as usize),
+                    granted_access: true,
+                    state: VmState::Created,
+                },
+            );
+            Ok(VmState::Created)
+        }
+
+        pub(crate) fn start(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+            let entry = self
+                .systems
+                .get_mut(name)
+                .ok_or_else(|| LifecycleError::NotFound(name.to_string()))?;
+            if !matches!(entry.state, VmState::Created | VmState::Stopped) {
+                return Err(LifecycleError::InvalidTransition {
+                    vm: name.to_string(),
+                    from: entry.state,
+                    to: VmState::Running,
+                });
+            }
+            if entry.system.is_none() {
+                entry.system = Some(self.api.create_system(&entry.config)? as usize);
+                entry.granted_access = true;
+            }
+            let system = entry.system.ok_or_else(|| {
+                LifecycleError::Operation("HCS system handle was not created".into())
+            })? as HcsHandle;
+            if let Err(error) = self.api.run_system_operation(
+                system,
+                "HcsStartComputeSystem",
+                self.api.start_compute_system,
+            ) {
+                entry.state = VmState::Failed;
+                return Err(error);
+            }
+            entry.state = VmState::Running;
+            Ok(VmState::Running)
+        }
+
+        pub(crate) fn stop(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+            let entry = self
+                .systems
+                .get_mut(name)
+                .ok_or_else(|| LifecycleError::NotFound(name.to_string()))?;
+            if entry.state != VmState::Running {
+                return Err(LifecycleError::InvalidTransition {
+                    vm: name.to_string(),
+                    from: entry.state,
+                    to: VmState::Stopped,
+                });
+            }
+            let system = entry.system.ok_or_else(|| {
+                LifecycleError::Operation("running HCS VM has no system handle".into())
+            })? as HcsHandle;
+            if let Err(error) = self.api.run_system_operation(
+                system,
+                "HcsShutDownComputeSystem",
+                self.api.shutdown_compute_system,
+            ) {
+                entry.state = VmState::Failed;
+                return Err(error);
+            }
+            unsafe {
+                (self.api.close_compute_system)(system);
+            }
+            entry.system = None;
+            entry.state = VmState::Stopped;
+            if entry.granted_access {
+                self.api.revoke_for_config(&entry.config)?;
+                entry.granted_access = false;
+            }
+            Ok(VmState::Stopped)
+        }
+
+        pub(crate) fn status(&self, name: &str) -> Result<VmState, LifecycleError> {
+            self.systems
+                .get(name)
+                .map(|entry| entry.state)
+                .ok_or_else(|| LifecycleError::NotFound(name.to_string()))
+        }
+
+        pub(crate) fn delete(&mut self, name: &str) -> Result<(), LifecycleError> {
+            let entry = self
+                .systems
+                .get_mut(name)
+                .ok_or_else(|| LifecycleError::NotFound(name.to_string()))?;
+            if entry.state == VmState::Running {
+                return Err(LifecycleError::InvalidTransition {
+                    vm: name.to_string(),
+                    from: VmState::Running,
+                    to: VmState::Deleted,
+                });
+            }
+            if let Some(system) = entry.system {
+                let system = system as HcsHandle;
+                if entry.state == VmState::Failed {
+                    self.api.run_system_operation(
+                        system,
+                        "HcsTerminateComputeSystem",
+                        self.api.terminate_compute_system,
+                    )?;
+                }
+                unsafe {
+                    (self.api.close_compute_system)(system);
+                }
+                entry.system = None;
+                entry.state = VmState::Stopped;
+            }
+            if entry.granted_access {
+                self.api.revoke_for_config(&entry.config)?;
+                entry.granted_access = false;
+            }
+            self.systems.remove(name);
+            Ok(())
+        }
+    }
+
+    impl Drop for HcsVmBackend {
+        fn drop(&mut self) {
+            for (name, entry) in &self.systems {
+                if let Some(system) = entry.system {
+                    unsafe {
+                        (self.api.close_compute_system)(system as HcsHandle);
+                    }
+                }
+                if entry.granted_access {
+                    if let Err(error) = self.api.revoke_for_config(&entry.config) {
+                        eprintln!(
+                            "Rux could not revoke HCS boot disk access for VM '{name}': {error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    impl HcsApi {
+        fn revoke_for_config(&self, config: &VmConfig) -> Result<(), LifecycleError> {
+            let disk_path = config.boot_disk_path.as_ref().ok_or_else(|| {
+                LifecycleError::Cleanup("HCS VM has no boot disk to revoke".into())
+            })?;
+            let disk_path = disk_path.to_str().ok_or_else(|| {
+                LifecycleError::Cleanup("HCS boot disk path is not valid Unicode".into())
+            })?;
+            self.revoke_access(&wide(&config.name), &wide(disk_path))
+        }
+    }
+
+    fn hcs_error(action: &str, result: i32, details: &str) -> LifecycleError {
+        let details = if details.is_empty() {
+            String::new()
+        } else {
+            format!(": {details}")
+        };
+        LifecycleError::Operation(format!(
+            "{action} failed with HRESULT 0x{:08X}{details}",
+            result as u32
+        ))
+    }
+
+    fn with_cleanup(error: LifecycleError, cleanup: Result<(), LifecycleError>) -> LifecycleError {
+        match cleanup {
+            Ok(()) => error,
+            Err(cleanup) => LifecycleError::Cleanup(format!("{error}; cleanup failed: {cleanup}")),
+        }
+    }
+
+    unsafe fn read_result_document(document: *const u16) -> String {
+        if document.is_null() {
+            return String::new();
+        }
+        let mut length = 0;
+        while length < 16_384 && unsafe { *document.add(length) } != 0 {
+            length += 1;
+        }
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(document, length) })
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) use native::HcsVmBackend;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rux_hypervisor::VmConfig;
+
+    #[test]
+    fn generated_hcs_document_has_uefi_disk_and_resource_settings() {
+        let config = VmConfig {
+            name: "rux-test".into(),
+            cpus: 2,
+            memory_mb: 1024,
+            boot_disk_path: Some(PathBuf::from(r"C:\Rux\linux.vhdx")),
+        };
+        let document: serde_json::Value =
+            serde_json::from_str(&build_compute_system_configuration(&config).unwrap()).unwrap();
+
+        assert_eq!(document["SchemaVersion"]["Major"], 2);
+        assert_eq!(document["SchemaVersion"]["Minor"], 1);
+        assert_eq!(
+            document["ShouldTerminateOnLastHandleClosed"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            document["VirtualMachine"]["ComputeTopology"]["Processor"]["Count"],
+            2
+        );
+        assert_eq!(
+            document["VirtualMachine"]["ComputeTopology"]["Memory"]["SizeInMB"],
+            1024
+        );
+        assert_eq!(
+            document["VirtualMachine"]["Devices"]["Scsi"]["Primary disk"]["Attachments"]["0"]
+                ["Path"],
+            r"C:\Rux\linux.vhdx"
+        );
+    }
+
+    #[test]
+    fn hcs_document_rejects_missing_or_non_vhdx_boot_disks() {
+        let mut config = VmConfig {
+            name: "rux-test".into(),
+            cpus: 1,
+            memory_mb: 128,
+            boot_disk_path: None,
+        };
+        assert!(matches!(
+            build_compute_system_configuration(&config),
+            Err(LifecycleError::InvalidConfiguration(_))
+        ));
+
+        config.boot_disk_path = Some(PathBuf::from(r"C:\Rux\linux.raw"));
+        assert!(matches!(
+            build_compute_system_configuration(&config),
+            Err(LifecycleError::InvalidConfiguration(_))
+        ));
+    }
+}

@@ -40,6 +40,13 @@
 
 ## Unreleased
 
+### Added
+
+- HCS VM create, start, shutdown, status, and delete lifecycle using a
+  caller-supplied bootable VHDX.
+- HCS boot-disk access grants with revocation on shutdown, deletion, failed
+  creation cleanup, and backend drop.
+
 ### Fixed
 
 - HCS and WHP lifecycle calls report unimplemented guest operations instead of

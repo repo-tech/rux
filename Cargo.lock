@@ -381,6 +381,7 @@ version = "0.3.0"
 dependencies = [
  "rux-core",
  "rux-hypervisor",
+ "serde_json",
  "windows-sys 0.59.0",
 ]
 
