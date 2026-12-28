@@ -19,7 +19,8 @@
   locally.
 - [x] Pass hosted Linux strict Clippy after the Linux-only helper gating fix
   (CI run `52304693649`, commit `d5ede1d`).
-- [ ] Pass the latest hosted Windows CI run for the HCS lifecycle branch.
+- [x] Pass hosted Windows CI for the HCS lifecycle branch (CI run
+  `52304693649`, commit `d5ede1d`).
 - [ ] Boot a verified Linux VHDX on a virtualization-enabled Windows runner.
 
 ## Guest runtime
