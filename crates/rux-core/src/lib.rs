@@ -38,28 +38,6 @@ impl fmt::Display for PlatformCapabilities {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unknown_hypervisor_state_is_not_displayed_as_a_negative_result() {
-        let capabilities = PlatformCapabilities {
-            os_name: "Windows".to_string(),
-            os_build: 19045,
-            architecture: "AMD64".to_string(),
-            hypervisor_detected: None,
-            virtualization_dll_present: true,
-            backend: BackendKind::WindowsHypervisorPlatform,
-        };
-
-        let display = capabilities.to_string();
-        assert!(display.contains("hypervisor=unknown"));
-        assert!(display.contains("virtualization_api_dll=true"));
-        assert!(display.contains("backend_candidate=WindowsHypervisorPlatform"));
-    }
-}
-
 pub trait Platform: Send + Sync {
     fn capabilities(&self) -> Result<PlatformCapabilities, RuxError>;
 }
@@ -115,5 +93,27 @@ impl RuxError {
             kind,
             message: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_hypervisor_state_is_not_displayed_as_a_negative_result() {
+        let capabilities = PlatformCapabilities {
+            os_name: "Windows".to_string(),
+            os_build: 19045,
+            architecture: "AMD64".to_string(),
+            hypervisor_detected: None,
+            virtualization_dll_present: true,
+            backend: BackendKind::WindowsHypervisorPlatform,
+        };
+
+        let display = capabilities.to_string();
+        assert!(display.contains("hypervisor=unknown"));
+        assert!(display.contains("virtualization_api_dll=true"));
+        assert!(display.contains("backend_candidate=WindowsHypervisorPlatform"));
     }
 }
