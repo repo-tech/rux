@@ -124,7 +124,7 @@ fn doctor() -> anyhow::Result<()> {
             checks.push(DoctorCheck::new(
                 "virtualization-platform",
                 CapabilityStatus::RequiresElevation,
-                "vmcompute.dll is present, but Windows feature activation and hypervisor state require elevated confirmation",
+                "WHP/HCS client DLLs may be present, but firmware virtualization, optional feature state, and actual VM creation are not established by this probe",
             ));
         }
         Err(error) => checks.push(DoctorCheck::new(

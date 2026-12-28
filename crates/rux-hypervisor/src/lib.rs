@@ -73,7 +73,7 @@ pub struct BackendCapabilities {
     pub kind: BackendKind,
     pub available: bool,
     pub host_version_supported: bool,
-    pub virtualization_enabled: bool,
+    pub virtualization_enabled: Option<bool>,
     pub elevated_verification_required: bool,
     pub detail: String,
 }
@@ -156,7 +156,7 @@ impl HypervisorBackend for MockBackend {
             kind: BackendKind::Mock,
             available: true,
             host_version_supported: true,
-            virtualization_enabled: true,
+            virtualization_enabled: None,
             elevated_verification_required: false,
             detail: "deterministic portable test backend".to_string(),
         }

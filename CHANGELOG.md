@@ -49,6 +49,9 @@
 
 ### Fixed
 
+- Host diagnostics no longer infer a running hypervisor or enabled
+  virtualization from service/client DLL presence; unverified capability state
+  is reported as unknown.
 - HCS and WHP lifecycle calls report unimplemented guest operations instead of
   claiming an HCS VM is deleted or that cleanup succeeded.
 - HCS capability probing loads its client APIs from `computecore.dll` instead

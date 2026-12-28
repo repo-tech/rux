@@ -9,19 +9,37 @@
 
 ## HCS VM foundation
 
+- [x] Audit branch, tags, architecture, and working tree; `v0.2.0` is the latest
+  release (`rux.exe` plus SHA256SUMS). It has no installer and predates the
+  feature-branch HCS lifecycle.
 - [x] Probe HCS client APIs from `computecore.dll`.
 - [x] Report unsupported/unimplemented lifecycle operations honestly.
 - [x] Create, start, shut down, inspect process-local status, and delete an HCS
   compute system from a caller-supplied VHDX.
 - [x] Grant the VM access to its boot disk and revoke it on handled cleanup
   paths.
-- [x] Validate Windows workspace tests, strict Clippy, and release CLI build
-  locally.
+- [x] Validate current diagnostics changes locally with formatting, Windows
+  workspace check, full workspace tests (18 passed, 1 existing WHP integration
+  test ignored because it requires an elevated integration runner), strict
+  Clippy, and release CLI build.
 - [x] Pass hosted Linux strict Clippy after the Linux-only helper gating fix
   (CI run `52304693649`, commit `d5ede1d`).
 - [x] Pass hosted Windows CI for the HCS lifecycle branch (CI run
   `52304693649`, commit `d5ede1d`).
 - [ ] Boot a verified Linux VHDX on a virtualization-enabled Windows runner.
+- [ ] Pass hosted Windows and Linux CI for the unknown-state diagnostics fix.
+
+## Windows host evidence
+
+- **Implemented and verified:** Windows 10 Home build 19045 x64; HCS/WHP API
+  DLLs are available and HCS exports load. Rux reports hypervisor/firmware
+  state as unknown rather than deriving it from DLL presence.
+- **Implemented, not verified on real hardware:** HCS create/start/shutdown/
+  delete implementation using an external VHDX.
+- **Blocked by host/environment:** Optional-feature inspection requires
+  elevation; WMI/system hypervisor signals conflict. No real HCS VM test ran.
+- **Not implemented:** Linux image provisioning, guest boot/readiness, and
+  Linux command execution.
 
 ## Guest runtime
 

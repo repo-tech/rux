@@ -16,6 +16,44 @@ elevated setup process documented by your organization.
 
 ## Diagnostics
 
+Run the feature query from an elevated PowerShell. These checks report host
+configuration; they do not prove that Rux can create a VM or boot Linux.
+
+```powershell
+Get-CimInstance Win32_OperatingSystem |
+  Select-Object Caption, Version, BuildNumber, OSArchitecture
+Get-CimInstance Win32_Processor |
+  Select-Object Name, VirtualizationFirmwareEnabled,
+    VMMonitorModeExtensions, SecondLevelAddressTranslationExtensions
+Get-CimInstance Win32_ComputerSystem |
+  Select-Object HypervisorPresent
+Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
+foreach ($name in 'vmcompute', 'vmms', 'hns') {
+  try {
+    Get-Service -Name $name -ErrorAction Stop |
+      Select-Object Name, Status, StartType
+  } catch {
+    Write-Output "$name : unavailable ($($_.Exception.Message))"
+  }
+}
+foreach ($path in "$env:windir\System32\WinHvPlatform.dll",
+  "$env:windir\System32\computecore.dll") {
+  if (Test-Path $path) {
+    Get-Item $path | Select-Object FullName, Length
+  } else {
+    Write-Output "$path : missing"
+  }
+}
+```
+
+`rux backend info` distinguishes API DLL/export availability from virtualization
+state. `probe-ready` means the client API loaded; it is not evidence that HCS
+created a VM or that a guest booted. `virtualization_enabled: null` and
+`hypervisor=unknown` mean Rux has not established those states; they are not a
+negative hardware result. The `backend_candidate` display names a possible
+backend, not an active VM.
+
 ```powershell
 rux doctor
 rux backend list
