@@ -75,6 +75,12 @@
 
 ### Fixed
 
+- HCS Linux direct boot now emits `LinuxKernelDirect` without a simultaneous
+  `Uefi` chipset object; VHDX boot retains its UEFI configuration.
+- Failed asynchronous HCS creation closes the returned handle without issuing
+  a termination request, and primary/cleanup failures remain separately
+  identified.
+- Linux builds no longer report Windows-only serial-console state as dead code.
 - Host diagnostics no longer infer a running hypervisor or enabled
   virtualization from service/client DLL presence; unverified capability state
   is reported as unknown.

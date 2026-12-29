@@ -40,7 +40,6 @@ pub(super) fn build_compute_system_configuration(
         (
             2,
             serde_json::json!({
-                "Uefi": { "Console": "ComPort1" },
                 "LinuxKernelDirect": {
                     "KernelFilePath": kernel_path,
                     "InitRdPath": initrd_path,
@@ -150,6 +149,15 @@ fn hcs_error(action: &str, result: i32, details: &str) -> LifecycleError {
     }
 }
 
+fn with_cleanup(error: LifecycleError, cleanup: Result<(), LifecycleError>) -> LifecycleError {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => LifecycleError::Cleanup(format!(
+            "operation error: {error}; cleanup error: {cleanup}"
+        )),
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn validate_boot_disk(path: &Path) -> Result<PathBuf, LifecycleError> {
     if !path.is_file() {
@@ -194,7 +202,7 @@ fn validate_boot_file(path: &Path, label: &str) -> Result<PathBuf, LifecycleErro
 mod native {
     use super::{
         build_compute_system_configuration, hcs_error, path_as_str, validate_boot_disk,
-        validate_boot_file,
+        validate_boot_file, with_cleanup,
     };
     use rux_hypervisor::{LifecycleError, VmConfig, VmState};
     use std::collections::BTreeMap;
@@ -442,14 +450,6 @@ mod native {
                 return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
             }
             if let Err(error) = self.wait(operation, "HcsCreateComputeSystem") {
-                let error = with_cleanup(
-                    error,
-                    self.run_system_operation(
-                        system,
-                        "HcsTerminateComputeSystem after incomplete creation",
-                        self.terminate_compute_system,
-                    ),
-                );
                 unsafe {
                     (self.close_compute_system)(system);
                 }
@@ -723,13 +723,6 @@ mod native {
         }
     }
 
-    fn with_cleanup(error: LifecycleError, cleanup: Result<(), LifecycleError>) -> LifecycleError {
-        match cleanup {
-            Ok(()) => error,
-            Err(cleanup) => LifecycleError::Cleanup(format!("{error}; cleanup failed: {cleanup}")),
-        }
-    }
-
     unsafe fn read_result_document(document: *const u16) -> String {
         if document.is_null() {
             return String::new();
@@ -802,6 +795,11 @@ mod tests {
                 ["Path"],
             r"C:\Rux\linux.vhdx"
         );
+        let chipset = document["VirtualMachine"]["Chipset"]
+            .as_object()
+            .expect("UEFI chipset object");
+        assert!(chipset.contains_key("Uefi"));
+        assert!(!chipset.contains_key("LinuxKernelDirect"));
     }
 
     #[test]
@@ -833,9 +831,22 @@ mod tests {
             r"\\.\pipe\rux-linux-direct"
         );
         assert_eq!(
-            document["VirtualMachine"]["Chipset"]["Uefi"]["Console"],
-            "ComPort1"
+            document["VirtualMachine"]["Chipset"]["LinuxKernelDirect"]["KernelCmdLine"],
+            "console=ttyS0,115200 rdinit=/init panic=-1"
         );
+        assert_eq!(
+            document["VirtualMachine"]["ComputeTopology"]["Processor"]["Count"],
+            2
+        );
+        assert_eq!(
+            document["VirtualMachine"]["ComputeTopology"]["Memory"]["SizeInMB"],
+            512
+        );
+        let chipset = document["VirtualMachine"]["Chipset"]
+            .as_object()
+            .expect("direct-boot chipset object");
+        assert!(chipset.contains_key("LinuxKernelDirect"));
+        assert!(!chipset.contains_key("Uefi"));
     }
 
     #[test]
@@ -885,5 +896,22 @@ mod tests {
             build_compute_system_configuration(&config),
             Err(LifecycleError::InvalidConfiguration(_))
         ));
+    }
+
+    #[test]
+    fn cleanup_failure_keeps_primary_and_cleanup_errors_distinguishable() {
+        let primary = hcs_error(
+            "HcsCreateComputeSystem",
+            0x8007_000Du32 as i32,
+            "invalid config",
+        );
+        let combined = with_cleanup(
+            primary,
+            Err(LifecycleError::Operation("close failed".into())),
+        );
+        let message = combined.to_string();
+        assert!(message.contains("operation error: VM operation failed:"));
+        assert!(message.contains("0x8007000D"));
+        assert!(message.contains("cleanup error: VM operation failed: close failed"));
     }
 }

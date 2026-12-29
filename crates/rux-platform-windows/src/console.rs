@@ -22,6 +22,7 @@ pub struct HcsSerialListener {
 pub struct HcsSerialConsole {
     #[cfg(windows)]
     pipe: std::fs::File,
+    #[cfg(windows)]
     pending: Vec<u8>,
 }
 
@@ -441,6 +442,7 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(path.as_os_str().encode_wide().chain(Some(0)).collect())
 }
 
+#[cfg(any(windows, test))]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);

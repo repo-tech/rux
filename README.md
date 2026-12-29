@@ -30,6 +30,8 @@ No Rux-managed Linux boot has been verified yet.
 
 The direct-boot and initramfs unit tests use synthetic fixtures; they do not
 verify that HCS can boot a supplied kernel or that Ubuntu commands execute.
+HCS direct-kernel documents use `LinuxKernelDirect` without a `Uefi` chipset
+object; VHDX boot documents continue to use UEFI.
 There are no verified upstream kernel/rootfs artifacts in the repository and
 no successful Rux guest boot. A locally prepared Ubuntu 24.04.5 rootfs was
 authenticated from Canonical's signed Base manifest, augmented with packages
