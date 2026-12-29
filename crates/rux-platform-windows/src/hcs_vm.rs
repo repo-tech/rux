@@ -5,33 +5,78 @@ pub(super) fn build_compute_system_configuration(
     config: &VmConfig,
 ) -> Result<String, LifecycleError> {
     config.validate()?;
-    let disk_path = config
-        .boot_disk_path
-        .as_ref()
-        .ok_or_else(|| {
-            LifecycleError::InvalidConfiguration(
-                "HCS Linux VMs require a bootable VHDX in boot_disk_path".into(),
-            )
-        })?
-        .to_str()
-        .ok_or_else(|| {
-            LifecycleError::InvalidConfiguration("HCS boot disk path must be valid Unicode".into())
+    let (schema_minor, chipset, devices) = if let Some(kernel_path) = &config.kernel_path {
+        let initrd_path = config.initrd_path.as_ref().ok_or_else(|| {
+            LifecycleError::InvalidConfiguration("Linux direct boot requires an initrd".into())
         })?;
-    if !Path::new(disk_path)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"))
-    {
-        return Err(LifecycleError::InvalidConfiguration(
-            "HCS boot disk must use the .vhdx format".into(),
-        ));
-    }
-
-    let document = serde_json::json!({
-        "SchemaVersion": { "Major": 2, "Minor": 1 },
-        "Owner": "Rux",
-        "ShouldTerminateOnLastHandleClosed": true,
-        "VirtualMachine": {
-            "Chipset": {
+        let console_pipe_path = config.console_pipe_path.as_ref().ok_or_else(|| {
+            LifecycleError::InvalidConfiguration(
+                "Linux direct boot requires a named-pipe serial console".into(),
+            )
+        })?;
+        let kernel_path = path_as_str(kernel_path, "HCS kernel path must be valid Unicode")?;
+        let initrd_path = path_as_str(initrd_path, "HCS initrd path must be valid Unicode")?;
+        let console_pipe_path = path_as_str(
+            console_pipe_path,
+            "HCS serial console path must be valid Unicode",
+        )?;
+        if !console_pipe_path.starts_with(r"\\.\pipe\") {
+            return Err(LifecycleError::InvalidConfiguration(
+                "HCS serial console must use a local named pipe".into(),
+            ));
+        }
+        let kernel_cmdline = config
+            .kernel_cmdline
+            .as_deref()
+            .unwrap_or("console=ttyS0,115200 rdinit=/init panic=-1");
+        if !kernel_cmdline.contains("console=ttyS0") {
+            return Err(LifecycleError::InvalidConfiguration(
+                "Linux direct boot command line must enable console=ttyS0".into(),
+            ));
+        }
+        (
+            2,
+            serde_json::json!({
+                "Uefi": { "Console": "ComPort1" },
+                "LinuxKernelDirect": {
+                    "KernelFilePath": kernel_path,
+                    "InitRdPath": initrd_path,
+                    "KernelCmdLine": kernel_cmdline
+                }
+            }),
+            serde_json::json!({
+                "ComPorts": {
+                    "0": { "NamedPipe": console_pipe_path }
+                }
+            }),
+        )
+    } else {
+        let disk_path = config
+            .boot_disk_path
+            .as_ref()
+            .ok_or_else(|| {
+                LifecycleError::InvalidConfiguration(
+                    "HCS Linux VMs require a bootable VHDX or Linux direct-boot kernel/initrd"
+                        .into(),
+                )
+            })?
+            .to_str()
+            .ok_or_else(|| {
+                LifecycleError::InvalidConfiguration(
+                    "HCS boot disk path must be valid Unicode".into(),
+                )
+            })?;
+        if !Path::new(disk_path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"))
+        {
+            return Err(LifecycleError::InvalidConfiguration(
+                "HCS boot disk must use the .vhdx format".into(),
+            ));
+        }
+        (
+            1,
+            serde_json::json!({
                 "Uefi": {
                     "BootThis": {
                         "DevicePath": "Primary disk",
@@ -39,17 +84,8 @@ pub(super) fn build_compute_system_configuration(
                         "DeviceType": "ScsiDrive"
                     }
                 }
-            },
-            "ComputeTopology": {
-                "Memory": {
-                    "Backing": "Virtual",
-                    "SizeInMB": config.memory_mb
-                },
-                "Processor": {
-                    "Count": config.cpus
-                }
-            },
-            "Devices": {
+            }),
+            serde_json::json!({
                 "Scsi": {
                     "Primary disk": {
                         "Attachments": {
@@ -60,12 +96,35 @@ pub(super) fn build_compute_system_configuration(
                         }
                     }
                 }
-            }
+            }),
+        )
+    };
+    let document = serde_json::json!({
+        "SchemaVersion": { "Major": 2, "Minor": schema_minor },
+        "Owner": "Rux",
+        "ShouldTerminateOnLastHandleClosed": true,
+        "VirtualMachine": {
+            "Chipset": chipset,
+            "ComputeTopology": {
+                "Memory": {
+                    "Backing": "Virtual",
+                    "SizeInMB": config.memory_mb
+                },
+                "Processor": {
+                    "Count": config.cpus
+                }
+            },
+            "Devices": devices
         }
     });
 
     serde_json::to_string(&document)
         .map_err(|error| LifecycleError::InvalidConfiguration(error.to_string()))
+}
+
+fn path_as_str<'a>(path: &'a Path, error: &str) -> Result<&'a str, LifecycleError> {
+    path.to_str()
+        .ok_or_else(|| LifecycleError::InvalidConfiguration(error.into()))
 }
 
 #[cfg(target_os = "windows")]
@@ -93,8 +152,26 @@ pub(super) fn validate_boot_disk(path: &Path) -> Result<PathBuf, LifecycleError>
 }
 
 #[cfg(target_os = "windows")]
+fn validate_boot_file(path: &Path, label: &str) -> Result<PathBuf, LifecycleError> {
+    if !path.is_file() {
+        return Err(LifecycleError::InvalidConfiguration(format!(
+            "HCS {label} file does not exist or is not a file: {}",
+            path.display()
+        )));
+    }
+    path.canonicalize().map_err(|error| {
+        LifecycleError::InvalidConfiguration(format!(
+            "could not resolve HCS {label} file {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(target_os = "windows")]
 mod native {
-    use super::{build_compute_system_configuration, validate_boot_disk};
+    use super::{
+        build_compute_system_configuration, path_as_str, validate_boot_disk, validate_boot_file,
+    };
     use rux_hypervisor::{LifecycleError, VmConfig, VmState};
     use std::collections::BTreeMap;
     use std::ffi::{c_void, CString};
@@ -259,27 +336,55 @@ mod native {
         }
 
         fn create_system(&self, config: &VmConfig) -> Result<HcsHandle, LifecycleError> {
-            let disk_path = config.boot_disk_path.as_ref().ok_or_else(|| {
-                LifecycleError::InvalidConfiguration("HCS Linux VMs require a bootable VHDX".into())
-            })?;
-            let canonical_disk = validate_boot_disk(disk_path)?;
             let mut resolved_config = config.clone();
-            resolved_config.boot_disk_path = Some(canonical_disk.clone());
+            let disk_path = if let Some(path) = &config.boot_disk_path {
+                let canonical_disk = validate_boot_disk(path)?;
+                resolved_config.boot_disk_path = Some(canonical_disk.clone());
+                Some(canonical_disk)
+            } else {
+                if super::super::read_windows_build() < 18286 {
+                    return Err(LifecycleError::UnsupportedHost(
+                        "HCS LinuxKernelDirect requires Windows build 18286 or newer".into(),
+                    ));
+                }
+                resolved_config.kernel_path = Some(validate_boot_file(
+                    config.kernel_path.as_deref().ok_or_else(|| {
+                        LifecycleError::InvalidConfiguration(
+                            "Linux direct boot requires a kernel file".into(),
+                        )
+                    })?,
+                    "kernel",
+                )?);
+                resolved_config.initrd_path = Some(validate_boot_file(
+                    config.initrd_path.as_deref().ok_or_else(|| {
+                        LifecycleError::InvalidConfiguration(
+                            "Linux direct boot requires an initrd file".into(),
+                        )
+                    })?,
+                    "initrd",
+                )?);
+                None
+            };
             let document = build_compute_system_configuration(&resolved_config)?;
             let id = wide(&config.name);
-            let disk_path = wide(canonical_disk.to_str().ok_or_else(|| {
-                LifecycleError::InvalidConfiguration(
-                    "HCS boot disk path must be valid Unicode".into(),
-                )
-            })?);
-            let grant_result = unsafe { (self.grant_vm_access)(id.as_ptr(), disk_path.as_ptr()) };
-            if grant_result != 0 {
-                return Err(hcs_error("HcsGrantVmAccess", grant_result, ""));
+            let disk_path = disk_path
+                .as_deref()
+                .map(|path| path_as_str(path, "HCS boot disk path must be valid Unicode"))
+                .transpose()?
+                .map(wide);
+            if let Some(disk_path) = &disk_path {
+                let grant_result =
+                    unsafe { (self.grant_vm_access)(id.as_ptr(), disk_path.as_ptr()) };
+                if grant_result != 0 {
+                    return Err(hcs_error("HcsGrantVmAccess", grant_result, ""));
+                }
             }
             let document = wide(&document);
             let operation = match self.new_operation() {
                 Ok(operation) => operation,
-                Err(error) => return Err(self.revoke_after_failure(&id, &disk_path, error)),
+                Err(error) => {
+                    return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error))
+                }
             };
             let mut system = std::ptr::null_mut();
             let create_result = unsafe {
@@ -313,7 +418,7 @@ mod native {
                     hcs_error("HcsCreateComputeSystem", create_result, ""),
                     cleanup,
                 );
-                return Err(self.revoke_after_failure(&id, &disk_path, error));
+                return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
             }
             if system.is_null() {
                 unsafe {
@@ -322,7 +427,7 @@ mod native {
                 let error = LifecycleError::Operation(
                     "HcsCreateComputeSystem returned a null system handle".into(),
                 );
-                return Err(self.revoke_after_failure(&id, &disk_path, error));
+                return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
             }
             if let Err(error) = self.wait(operation, "HcsCreateComputeSystem") {
                 let error = with_cleanup(
@@ -336,7 +441,7 @@ mod native {
                 unsafe {
                     (self.close_compute_system)(system);
                 }
-                return Err(self.revoke_after_failure(&id, &disk_path, error));
+                return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
             }
             Ok(system)
         }
@@ -344,10 +449,13 @@ mod native {
         fn revoke_after_failure(
             &self,
             id: &[u16],
-            disk_path: &[u16],
+            disk_path: Option<&[u16]>,
             error: LifecycleError,
         ) -> LifecycleError {
-            with_cleanup(error, self.revoke_access(id, disk_path))
+            match disk_path {
+                Some(disk_path) => with_cleanup(error, self.revoke_access(id, disk_path)),
+                None => error,
+            }
         }
 
         fn revoke_access(&self, id: &[u16], disk_path: &[u16]) -> Result<(), LifecycleError> {
@@ -412,20 +520,47 @@ mod native {
         pub(crate) fn create(&mut self, config: VmConfig) -> Result<VmState, LifecycleError> {
             let mut config = config;
             config.validate()?;
-            let boot_disk_path = config.boot_disk_path.as_ref().ok_or_else(|| {
-                LifecycleError::InvalidConfiguration("HCS Linux VMs require a bootable VHDX".into())
-            })?;
-            config.boot_disk_path = Some(validate_boot_disk(boot_disk_path)?);
+            if let Some(boot_disk_path) = config.boot_disk_path.as_deref() {
+                config.boot_disk_path = Some(validate_boot_disk(boot_disk_path)?);
+            } else if config.kernel_path.is_some() {
+                if super::super::read_windows_build() < 18286 {
+                    return Err(LifecycleError::UnsupportedHost(
+                        "HCS LinuxKernelDirect requires Windows build 18286 or newer".into(),
+                    ));
+                }
+                config.kernel_path = Some(validate_boot_file(
+                    config.kernel_path.as_deref().ok_or_else(|| {
+                        LifecycleError::InvalidConfiguration(
+                            "Linux direct boot requires a kernel file".into(),
+                        )
+                    })?,
+                    "kernel",
+                )?);
+                config.initrd_path = Some(validate_boot_file(
+                    config.initrd_path.as_deref().ok_or_else(|| {
+                        LifecycleError::InvalidConfiguration(
+                            "Linux direct boot requires an initrd file".into(),
+                        )
+                    })?,
+                    "initrd",
+                )?);
+            } else {
+                return Err(LifecycleError::InvalidConfiguration(
+                    "HCS Linux VMs require a bootable VHDX or Linux direct-boot kernel/initrd"
+                        .into(),
+                ));
+            }
             if self.systems.contains_key(&config.name) {
                 return Err(LifecycleError::AlreadyExists(config.name));
             }
             let system = self.api.create_system(&config)?;
+            let granted_access = config.boot_disk_path.is_some();
             self.systems.insert(
                 config.name.clone(),
                 VmEntry {
                     config,
                     system: Some(system as usize),
-                    granted_access: true,
+                    granted_access,
                     state: VmState::Created,
                 },
             );
@@ -446,7 +581,7 @@ mod native {
             }
             if entry.system.is_none() {
                 entry.system = Some(self.api.create_system(&entry.config)? as usize);
-                entry.granted_access = true;
+                entry.granted_access = entry.config.boot_disk_path.is_some();
             }
             let system = entry.system.ok_or_else(|| {
                 LifecycleError::Operation("HCS system handle was not created".into())
@@ -622,6 +757,10 @@ mod tests {
             cpus: 2,
             memory_mb: 1024,
             boot_disk_path: Some(PathBuf::from(r"C:\Rux\linux.vhdx")),
+            kernel_path: None,
+            initrd_path: None,
+            kernel_cmdline: None,
+            console_pipe_path: None,
         };
         let document: serde_json::Value =
             serde_json::from_str(&build_compute_system_configuration(&config).unwrap()).unwrap();
@@ -648,12 +787,50 @@ mod tests {
     }
 
     #[test]
+    fn generated_hcs_document_configures_linux_kernel_direct_boot_and_serial() {
+        let config = VmConfig {
+            name: "rux-linux-direct".into(),
+            cpus: 2,
+            memory_mb: 512,
+            boot_disk_path: None,
+            kernel_path: Some(PathBuf::from(r"C:\Rux\vmlinuz-virt")),
+            initrd_path: Some(PathBuf::from(r"C:\Rux\initramfs.cpio.gz")),
+            kernel_cmdline: Some("console=ttyS0,115200 rdinit=/init panic=-1".into()),
+            console_pipe_path: Some(PathBuf::from(r"\\.\pipe\rux-linux-direct")),
+        };
+        let document: serde_json::Value =
+            serde_json::from_str(&build_compute_system_configuration(&config).unwrap()).unwrap();
+
+        assert_eq!(document["SchemaVersion"]["Minor"], 2);
+        assert_eq!(
+            document["VirtualMachine"]["Chipset"]["LinuxKernelDirect"]["KernelFilePath"],
+            r"C:\Rux\vmlinuz-virt"
+        );
+        assert_eq!(
+            document["VirtualMachine"]["Chipset"]["LinuxKernelDirect"]["InitRdPath"],
+            r"C:\Rux\initramfs.cpio.gz"
+        );
+        assert_eq!(
+            document["VirtualMachine"]["Devices"]["ComPorts"]["0"]["NamedPipe"],
+            r"\\.\pipe\rux-linux-direct"
+        );
+        assert_eq!(
+            document["VirtualMachine"]["Chipset"]["Uefi"]["Console"],
+            "ComPort1"
+        );
+    }
+
+    #[test]
     fn hcs_document_rejects_missing_or_non_vhdx_boot_disks() {
         let mut config = VmConfig {
             name: "rux-test".into(),
             cpus: 1,
             memory_mb: 128,
             boot_disk_path: None,
+            kernel_path: None,
+            initrd_path: None,
+            kernel_cmdline: None,
+            console_pipe_path: None,
         };
         assert!(matches!(
             build_compute_system_configuration(&config),
@@ -661,6 +838,31 @@ mod tests {
         ));
 
         config.boot_disk_path = Some(PathBuf::from(r"C:\Rux\linux.raw"));
+        assert!(matches!(
+            build_compute_system_configuration(&config),
+            Err(LifecycleError::InvalidConfiguration(_))
+        ));
+    }
+
+    #[test]
+    fn direct_boot_requires_a_local_serial_pipe_and_console_argument() {
+        let mut config = VmConfig {
+            name: "rux-linux-direct".into(),
+            cpus: 1,
+            memory_mb: 256,
+            boot_disk_path: None,
+            kernel_path: Some(PathBuf::from(r"C:\Rux\vmlinuz-virt")),
+            initrd_path: Some(PathBuf::from(r"C:\Rux\initramfs.cpio.gz")),
+            kernel_cmdline: Some("rdinit=/init".into()),
+            console_pipe_path: Some(PathBuf::from(r"\\.\pipe\rux-linux-direct")),
+        };
+        assert!(matches!(
+            build_compute_system_configuration(&config),
+            Err(LifecycleError::InvalidConfiguration(_))
+        ));
+
+        config.kernel_cmdline = Some("console=ttyS0,115200 rdinit=/init".into());
+        config.console_pipe_path = Some(PathBuf::from(r"C:\Rux\not-a-pipe"));
         assert!(matches!(
             build_compute_system_configuration(&config),
             Err(LifecycleError::InvalidConfiguration(_))

@@ -46,14 +46,14 @@
   caller-supplied bootable VHDX.
 - HCS boot-disk access grants with revocation on shutdown, deletion, failed
   creation cleanup, and backend drop.
-- HCS Linux direct-boot configuration, serial-console device wiring, and
-  restricted gzip-tar to `newc` initramfs construction foundations.
+- HCS Linux direct-boot configuration and serial-console device wiring
+  foundations.
 
 ### Not verified
 
-- Linux direct boot and guest command execution remain unverified. Current
-  initramfs/HCS tests use synthetic inputs and do not start a VM. No verified
-  Ubuntu userspace/kernel artifacts or guest console client are present.
+- Linux direct boot and guest command execution remain unverified. Current HCS
+  tests use synthetic inputs and do not start a VM. No verified Ubuntu
+  userspace/kernel artifacts or guest console client are present.
 - The available Windows host reports firmware virtualization and VM monitor
   extensions unavailable, and HCS inspection requires elevated or Hyper-V
   Administrators access. No VM boot was attempted; no Ubuntu, APT, Docker, or

@@ -39,8 +39,8 @@ Real virtual processor execution and Linux boot remain Phase 3.
   VM monitor extensions unavailable, and HCS inspection requires elevated or
   Hyper-V Administrators access.
 - Verified Ubuntu kernel/rootfs artifacts, serial-console client, guest health
-  detection, and command/shell execution: pending. Unit tests cover only
-  synthetic initramfs construction and HCS configuration generation.
+  detection, and command/shell execution: pending. Unit tests cover HCS
+  configuration generation only.
 - Distribution lifecycle: pending until genuine guest boot and command
   execution pass on the Windows HCS backend.
 - Docker guest workflows: pending

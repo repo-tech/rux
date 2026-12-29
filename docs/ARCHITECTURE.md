@@ -26,11 +26,11 @@ is not a dependency of Rux.
 The repository includes kernel artifact checksum verification, a distribution
 catalog, HCS export probing, a versioned API contract, and process-local HCS VM
 lifecycle code. The current feature branch also contains an HCS Linux
-direct-boot configuration and a restricted initramfs builder. Existing boot
-tests validate configuration and archive construction with synthetic fixtures;
-they do not start a VM. There is no verified Ubuntu rootfs or kernel artifact,
-guest console client, health detection, or guest command/shell channel, and real
-Linux boot has not been verified.
+direct-boot configuration and serial-console device wiring. Existing HCS tests
+validate configuration with synthetic inputs; they do not start a VM. There is
+no verified Ubuntu rootfs or kernel artifact, guest console client, health
+detection, or guest command/shell channel, and real Linux boot has not been
+verified.
 
 ## Future boot workflow
 

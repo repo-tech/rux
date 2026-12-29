@@ -57,14 +57,14 @@
 ## Genuine Ubuntu guest boot gate — blocked
 
 - [x] Audit the existing HCS direct-boot configuration, kernel checksum
-  verifier, initramfs builder, and mock/unit coverage.
+  verifier, and configuration unit coverage.
 - [ ] Obtain and verify an upstream Linux kernel and genuine Ubuntu LTS root
   filesystem. No verified guest artifacts are present in this workspace.
 - [ ] Implement a host-side serial-console client, boot health detection, guest
   command execution, interactive shell, and guest shutdown/restart handling.
 - [ ] Add and pass a real Windows HCS integration test that checks
   `/etc/os-release`, `uname -a`, Bash, and standard Linux commands inside the
-  Rux-managed guest. Synthetic archive/configuration tests are not boot proof.
+  Rux-managed guest. Synthetic HCS configuration tests are not boot proof.
 - [ ] Do not claim Ubuntu, APT, Docker, or Linux guest compatibility before the
   end-to-end gate passes.
 
@@ -83,9 +83,9 @@
   provide verified kernel/Ubuntu artifacts. Implement the console client and
   run the actual guest integration test there. Do not retry on this host until
   those prerequisites change.
-- Validation on this host: `cargo fmt --all -- --check` passed;
+- Validation on this host: `cargo fmt --all -- --check`,
   `cargo +1.98.0-x86_64-pc-windows-gnu check --workspace`, workspace tests
-  (23 passed, one elevated WHP integration test ignored), and strict Clippy
+  (20 passed, one elevated WHP integration test ignored), and strict Clippy
   passed. The default 1.101 GNU build-script executables could not run on this
   host (`STATUS_ENTRYPOINT_NOT_FOUND`); the installed MSVC toolchain lacks
   `link.exe`. These are Rust workspace checks, not guest integration evidence.

@@ -20,19 +20,18 @@ foundations; real Linux boot is not yet verified.
 - HCS export and capability probing
 - Process-local HCS VM lifecycle for a caller-supplied VHDX
 - HCS Linux direct-boot configuration and serial-console device wiring
-- Restricted gzip-tar to `newc` initramfs builder
 - Kernel SHA-256 artifact verification
 - Distribution catalog and local image path validation
 - Versioned integration API types
 - CLI backend diagnostics
 
-These are foundations only: the initramfs tests use synthetic fixtures, not an
-Ubuntu root filesystem. Rux has no verified Linux kernel or Ubuntu rootfs
-artifact, serial-console client, guest health check, or guest command/shell
-channel, and has not booted a Linux VM. Ubuntu, APT, Docker, and Linux guest
-compatibility are not established. Persistent VM ownership, networking,
-filesystem integration, distribution installation, and Docker Engine workloads
-are not implemented.
+These are foundations only: HCS tests verify generated configuration, not a
+Linux kernel boot. Rux has no verified Linux kernel or Ubuntu rootfs artifact,
+serial-console client, guest health check, or guest command/shell channel, and
+has not booted a Linux VM. Ubuntu, APT, Docker, and Linux guest compatibility
+are not established. Persistent VM ownership, networking, filesystem
+integration, distribution installation, and Docker Engine workloads are not
+implemented.
 The released `v0.2.0` binary is the earlier diagnostics/foundation release; the
 HCS lifecycle work is on an unreleased feature branch.
 

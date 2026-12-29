@@ -680,6 +680,10 @@ mod tests {
                     cpus: 1,
                     memory_mb: 128,
                     boot_disk_path: None,
+                    kernel_path: None,
+                    initrd_path: None,
+                    kernel_cmdline: None,
+                    console_pipe_path: None,
                 }),
                 Err(LifecycleError::InvalidConfiguration(_))
             ));
@@ -697,6 +701,10 @@ mod tests {
             cpus: 1,
             memory_mb: 128,
             boot_disk_path: None,
+            kernel_path: None,
+            initrd_path: None,
+            kernel_cmdline: None,
+            console_pipe_path: None,
         };
         let state = backend.create_vm(config).unwrap();
         assert_eq!(state, VmState::Created);

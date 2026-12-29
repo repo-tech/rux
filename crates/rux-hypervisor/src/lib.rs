@@ -10,6 +10,14 @@ pub struct VmConfig {
     pub memory_mb: u32,
     #[serde(default)]
     pub boot_disk_path: Option<PathBuf>,
+    #[serde(default)]
+    pub kernel_path: Option<PathBuf>,
+    #[serde(default)]
+    pub initrd_path: Option<PathBuf>,
+    #[serde(default)]
+    pub kernel_cmdline: Option<String>,
+    #[serde(default)]
+    pub console_pipe_path: Option<PathBuf>,
 }
 
 impl VmConfig {
@@ -34,6 +42,38 @@ impl VmConfig {
         if !(128..=32768).contains(&self.memory_mb) {
             return Err(LifecycleError::InvalidConfiguration(
                 "VM memory must be between 128 and 32768 MB".to_string(),
+            ));
+        }
+        let direct_boot_fields = [
+            self.kernel_path.is_some(),
+            self.initrd_path.is_some(),
+            self.console_pipe_path.is_some(),
+        ];
+        if direct_boot_fields.iter().any(|field| *field)
+            && !direct_boot_fields.iter().all(|field| *field)
+        {
+            return Err(LifecycleError::InvalidConfiguration(
+                "Linux direct boot requires kernel_path, initrd_path, and console_pipe_path"
+                    .to_string(),
+            ));
+        }
+        if self.kernel_cmdline.is_some() && self.kernel_path.is_none() {
+            return Err(LifecycleError::InvalidConfiguration(
+                "kernel_cmdline is only valid for Linux direct boot".to_string(),
+            ));
+        }
+        if self
+            .kernel_cmdline
+            .as_ref()
+            .is_some_and(|cmdline| cmdline.len() > 4096 || cmdline.contains('\0'))
+        {
+            return Err(LifecycleError::InvalidConfiguration(
+                "kernel command line must be at most 4096 bytes and contain no NUL".to_string(),
+            ));
+        }
+        if self.kernel_path.is_some() && self.boot_disk_path.is_some() {
+            return Err(LifecycleError::InvalidConfiguration(
+                "select either Linux direct boot or a VHDX boot disk, not both".to_string(),
             ));
         }
         Ok(())
@@ -262,6 +302,10 @@ mod tests {
             cpus: 2,
             memory_mb: 2048,
             boot_disk_path: None,
+            kernel_path: None,
+            initrd_path: None,
+            kernel_cmdline: None,
+            console_pipe_path: None,
         }
     }
 
