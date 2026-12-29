@@ -7,6 +7,7 @@ const GUEST_READY_MARKER: &[u8] = b"__RUX_GUEST_READY__";
 const MAX_CONSOLE_BUFFER: usize = 16 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_SERIAL_LINE_BYTES: usize = 3072;
+const MAX_ERROR_CONTEXT_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestCommandOutput {
@@ -22,7 +23,6 @@ pub struct HcsSerialListener {
 pub struct HcsSerialConsole {
     #[cfg(windows)]
     pipe: std::fs::File,
-    #[cfg(windows)]
     pending: Vec<u8>,
 }
 
@@ -176,6 +176,7 @@ impl HcsSerialListener {
 impl HcsSerialConsole {
     pub fn wait_ready(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
         self.read_until(GUEST_READY_MARKER, timeout)
+            .map_err(|error| self.with_console_context(error))
     }
 
     pub fn execute(&mut self, command: &str, timeout: Duration) -> io::Result<GuestCommandOutput> {
@@ -220,6 +221,7 @@ impl HcsSerialConsole {
             use std::io::Write;
             self.pipe.write_all(request.as_bytes())?;
             self.read_command_result(&prefix, suffix, timeout)
+                .map_err(|error| self.with_console_context(error))
         }
         #[cfg(not(windows))]
         {
@@ -229,6 +231,23 @@ impl HcsSerialConsole {
                 "HCS serial consoles require Windows",
             ))
         }
+    }
+
+    fn with_console_context(&self, error: io::Error) -> io::Error {
+        if self.pending.is_empty() {
+            return error;
+        }
+        let visible = self.pending.len().min(MAX_ERROR_CONTEXT_BYTES);
+        let output = String::from_utf8_lossy(&self.pending[..visible]);
+        let truncated = if visible < self.pending.len() {
+            format!(" (first {visible} of {} bytes)", self.pending.len())
+        } else {
+            String::new()
+        };
+        io::Error::new(
+            error.kind(),
+            format!("{error}; captured serial output before failure{truncated}:\n{output}"),
+        )
     }
 
     pub fn interactive(&mut self) -> io::Result<()> {

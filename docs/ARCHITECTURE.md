@@ -1,49 +1,60 @@
-# Rux Phase 3 Architecture
+# Rux architecture
 
 ```text
-Windows Host
-  -> rux-cli / rux-api SDK
-  -> Rux runtime manager
-  -> Host-neutral HypervisorBackend
-       -> Windows HCS implementation
-       -> Windows WHP implementation
-       -> Mock implementation
-  -> Linux kernel + initramfs/rootfs
-  -> Linux guest agent and shell
-  -> Alpine / Debian / Ubuntu
-  -> Optional Docker Engine
+Windows CLI
+  -> host-neutral HypervisorBackend
+       -> HCS VM implementation (Windows)
+       -> WHP partition prototype (Windows)
+       -> mock backend (tests)
+  -> LinuxKernelDirect + caller-provided kernel/initramfs
+  -> HCS COM1 named pipe
+  -> Ubuntu userspace shell (only when the supplied initramfs provides it)
 ```
 
-## Ownership boundaries
+## HCS boot path
 
-Rux owns host virtualization, VM lifecycle, guest boot state, resource limits,
-and distribution storage. Linux distributions remain genuine guest systems.
-Docker Engine is optional guest software. OxenDock is an external consumer and
-is not a dependency of Rux.
+The HCS backend builds a schema 2.2 compute-system document for direct Linux
+boot. The `Chipset` object contains `LinuxKernelDirect` with the kernel path,
+initrd path, and command line. The virtual COM1 device uses a host named pipe.
+The UEFI VHDX path is a separate schema 2.1 document and does not include
+`LinuxKernelDirect`.
 
-## Current implementation
+Before creating the compute system, Rux canonicalizes the selected boot files
+and calls `HcsGrantVmAccess` for every file HCS must read: the VHDX for disk
+boot, or both the kernel and initrd for direct boot. It revokes those grants on
+creation failure, shutdown, deletion, and backend drop. Cleanup failures are
+reported alongside the operation failure.
 
-The repository includes kernel artifact checksum verification, a distribution
-catalog, HCS export probing, a versioned API contract, and process-local HCS VM
-lifecycle code. The current feature branch also contains an HCS Linux
-direct-boot configuration and serial-console device wiring. Existing HCS tests
-validate configuration with synthetic inputs; they do not start a VM. There is
-no verified Ubuntu rootfs or kernel artifact, guest console client, health
-detection, or guest command/shell channel, and real Linux boot has not been
-verified.
+The process-local backend owns HCS handles and tracks the lifecycle state of
+VMs it created. It does not currently reopen or enumerate systems in separate
+CLI invocations. Closing the HCS handle and persistent management are not
+implemented as a guest manager service.
 
-## Future boot workflow
+## Console and userspace
 
-1. On a virtualization-capable Windows runner with authorized HCS access,
-   acquire and verify an upstream Linux kernel and genuine Ubuntu LTS userspace.
-2. Validate CPU, memory, storage, and network configuration.
-3. Create a persistent virtual disk.
-4. Build a HCS or WHP guest configuration.
-5. Start the compute system or partition.
-6. Connect the serial console and wait for a guest readiness signal.
-7. Verify `/etc/os-release`, `uname -a`, Bash, and standard Linux commands
-   through the guest channel; support interactive I/O and shutdown.
-8. Persist state and recover from crashes only after the actual guest path works.
+`HcsSerialListener` binds the named pipe before HCS starts the guest. The
+console reader handles buffered and partial reads, enforces an output limit,
+and preserves captured serial output when readiness or command processing
+fails. `rux guest run` can attach interactively or send one shell command over
+the guest's serial getty and return its output and exit status.
 
-No Ubuntu, APT, Docker, or Linux guest compatibility claim is supported until
-that end-to-end path passes on the real Windows VM backend.
+The Ubuntu initramfs builder adds an init script, systemd, an auto-login serial
+getty, and Rux readiness markers to a caller-provided, checksum-verified Ubuntu
+rootfs archive. These host-side checks and synthetic tests do not prove the
+kernel can boot under HCS or that the guest reaches userspace.
+
+## Current boundaries
+
+- No real Ubuntu guest boot has been verified.
+- The Ubuntu netboot `linux` and `initrd` pair is installer media. Ubuntu's
+  documented netboot flow uses it to start an installer and fetch an ISO; it is
+  not the installed root filesystem expected by Rux's serial shell workflow.
+- Separate `guest exec`, `guest list`, `guest inspect`, `guest start`,
+  `guest stop`, `guest restart`, and `guest delete` commands are not available.
+- The guest command path is serial-terminal based. There is no guest agent,
+  persistent daemon, PTY implementation, or independent stdout/stderr channel.
+- The WHP backend does not yet set up virtual processors or boot a kernel.
+
+The real integration test is ignored by default and requires a Windows HCS
+runner plus independently verified kernel and Ubuntu rootfs artifacts. See
+[Linux guest boot](linux-guest-boot.md) and [Windows setup](windows-setup.md).

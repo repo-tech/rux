@@ -54,6 +54,10 @@
   preservation, and systemd/serial-getty initramfs generation.
 - `rux kernel build-ubuntu-initrd` for building that initramfs from an
   independently verified Ubuntu base archive.
+- HCS VM ACL grants for direct-boot kernel and initrd files, with cleanup on
+  create failure, shutdown, deletion, and backend drop.
+- Captured serial output in readiness and command errors for boot diagnostics.
+- Linux guest boot and architecture documentation with current evidence limits.
 
 ### Not verified
 
@@ -88,6 +92,8 @@
   claiming an HCS VM is deleted or that cleanup succeeded.
 - HCS capability probing loads its client APIs from `computecore.dll` instead
   of probing the service module `vmcompute.dll`.
+- HCS direct boot now grants file access to both the kernel and initrd, not
+  only to VHDX boot disks.
 
 - Initialized the Rust workspace and CLI foundation.
 - Added Windows capability diagnostics and configuration handling.

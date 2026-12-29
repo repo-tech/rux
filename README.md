@@ -10,9 +10,9 @@ Rux is an independent, Rust-native Linux runtime and management project for Wind
 It uses supported Windows virtualization interfaces and does not wrap WSL, Docker,
 Podman, VirtualBox, VMware, or `wsl.exe`.
 
-**Current status:** an HCS direct-boot guest path, serial command channel, and
-Ubuntu LTS initramfs builder are implemented and covered by synthetic tests.
-No Rux-managed Linux boot has been verified yet.
+**Current status:** HCS direct-boot configuration, boot-artifact access
+management, serial-console handling, and an Ubuntu LTS initramfs builder are
+implemented. No Rux-managed Linux boot has been verified yet.
 
 - Portable `HypervisorBackend` lifecycle API
 - Deterministic mock backend
@@ -21,6 +21,7 @@ No Rux-managed Linux boot has been verified yet.
 - HCS export and capability probing
 - Process-local HCS VM lifecycle for a caller-supplied VHDX
 - HCS Linux direct-boot configuration and serial-console device wiring
+- HCS file-access grants for direct-boot kernel and initrd files
 - HCS serial readiness detection, command execution, and interactive serial shell
 - Ubuntu LTS rootfs archive validation and systemd-based initramfs generation
 - Kernel and rootfs SHA-256 verification
@@ -33,7 +34,9 @@ verify that HCS can boot a supplied kernel or that Ubuntu commands execute.
 HCS direct-kernel documents use `LinuxKernelDirect` without a `Uefi` chipset
 object; VHDX boot documents continue to use UEFI.
 There are no verified upstream kernel/rootfs artifacts in the repository and
-no successful Rux guest boot. A locally prepared Ubuntu 24.04.5 rootfs was
+no successful Rux guest boot. The Ubuntu netboot kernel/initrd pair boots an
+installer and does not contain the installed root filesystem used by the Rux
+serial-shell workflow. A locally prepared Ubuntu 24.04.5 rootfs was
 authenticated from Canonical's signed Base manifest, augmented with packages
 from authenticated Noble repositories, and used to validate initramfs
 generation; no HCS-compatible kernel has been verified. The initramfs
@@ -56,18 +59,14 @@ third-party VM launcher.
 - WHP support, hardware virtualization enabled in firmware
 - Administrator privileges may be required to enable or verify virtualization
 
-The current host is Windows 10 Home build 19045, with Intel VT-x shown as
-enabled in Task Manager; `HypervisorPresent=True`, WSL2, and the HCS services
-are also active. `Win32_Processor` reports firmware virtualization, VM monitor
-extensions, and SLAT as false, conflicting with those signals; this is
-inconclusive rather than proof that firmware virtualization is disabled. The
-current Rux process is not elevated and lacks
-Hyper-V Administrators membership. One direct HCS create attempt returned
-`0x8037011B`, which Windows decodes as insufficient HCS privileges; this is a
-confirmed permission blocker, not evidence that firmware virtualization is
-disabled. Optional-feature and BCD states remain unverified because those
-queries require elevation. No BIOS or boot setting has been changed. WSL2
-Ubuntu is not evidence of a Rux guest boot.
+The current non-elevated inspection confirms Windows 10 Home Single Language
+build 19045, `computecore.dll` and `WinHvPlatform.dll` present, and `vmcompute`
+running. The `vmms` service is absent. The current token is not an administrator
+and is not in `Hyper-V Administrators`. WMI and Windows optional-feature queries
+were denied, so firmware virtualization and hypervisor state remain unverified
+in this session. A prior HCS create attempt recorded in the Windows setup
+notes returned `0x8037011B`, an access/privilege failure; it did not establish
+kernel or Ubuntu startup. WSL2 Ubuntu is not evidence of a Rux guest boot.
 
 ## Commands
 
@@ -95,6 +94,11 @@ cargo run -p rux-cli -- guest run --kernel .\vmlinux `
   --command "cat /etc/os-release && uname -a && bash --version"
 ```
 
+`guest run --command` executes through the serial shell in that one-shot
+session. Separate `guest exec`, `guest list`, `guest inspect`, `guest start`,
+`guest stop`, `guest restart`, and `guest delete` commands are not implemented;
+HCS handle and state ownership remains process-local.
+
 Ubuntu Base archives are intentionally minimal and do not include systemd or
 gpgv; install those packages through a trusted Ubuntu package workflow before
 building the rootfs archive. Verify the source archive signatures and APT
@@ -115,6 +119,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), and
 [SECURITY.md](SECURITY.md) for design boundaries and development phases. See
-[Windows setup](docs/windows-setup.md) for host checks; API `probe-ready` does
-not mean that a VM can boot.
+[architecture](docs/architecture.md), [Linux guest boot](docs/linux-guest-boot.md),
+and [Windows setup](docs/windows-setup.md) for current boot status and host
+checks; API `probe-ready` does not mean that a VM can boot.
 

@@ -207,6 +207,7 @@ mod native {
     use rux_hypervisor::{LifecycleError, VmConfig, VmState};
     use std::collections::BTreeMap;
     use std::ffi::{c_void, CString};
+    use std::path::PathBuf;
 
     type HcsHandle = *mut c_void;
     type HcsProcedure = unsafe extern "system" fn() -> isize;
@@ -367,12 +368,14 @@ mod native {
             }
         }
 
-        fn create_system(&self, config: &VmConfig) -> Result<HcsHandle, LifecycleError> {
+        fn create_system(
+            &self,
+            config: &VmConfig,
+        ) -> Result<(HcsHandle, Vec<PathBuf>), LifecycleError> {
             let mut resolved_config = config.clone();
-            let disk_path = if let Some(path) = &config.boot_disk_path {
+            if let Some(path) = &config.boot_disk_path {
                 let canonical_disk = validate_boot_disk(path)?;
                 resolved_config.boot_disk_path = Some(canonical_disk.clone());
-                Some(canonical_disk)
             } else {
                 if super::super::read_windows_build() < 18286 {
                     return Err(LifecycleError::UnsupportedHost(
@@ -395,27 +398,34 @@ mod native {
                     })?,
                     "initrd",
                 )?);
-                None
-            };
+            }
             let document = build_compute_system_configuration(&resolved_config)?;
             let id = wide(&config.name);
-            let disk_path = disk_path
-                .as_deref()
-                .map(|path| path_as_str(path, "HCS boot disk path must be valid Unicode"))
-                .transpose()?
-                .map(wide);
-            if let Some(disk_path) = &disk_path {
+            let access_paths = vm_access_paths(&resolved_config);
+            let mut granted_paths = Vec::with_capacity(access_paths.len());
+            for path in access_paths {
+                let path_string =
+                    path_as_str(&path, "HCS boot artifact path must be valid Unicode")?;
+                let path_wide = wide(path_string);
                 let grant_result =
-                    unsafe { (self.grant_vm_access)(id.as_ptr(), disk_path.as_ptr()) };
+                    unsafe { (self.grant_vm_access)(id.as_ptr(), path_wide.as_ptr()) };
                 if grant_result != 0 {
-                    return Err(hcs_error("HcsGrantVmAccess", grant_result, ""));
+                    let error = hcs_error("HcsGrantVmAccess", grant_result, "");
+                    return Err(with_cleanup(
+                        error,
+                        self.revoke_access_paths(&id, &granted_paths),
+                    ));
                 }
+                granted_paths.push(path);
             }
             let document = wide(&document);
             let operation = match self.new_operation() {
                 Ok(operation) => operation,
                 Err(error) => {
-                    return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error))
+                    return Err(with_cleanup(
+                        error,
+                        self.revoke_access_paths(&id, &granted_paths),
+                    ));
                 }
             };
             let mut system = std::ptr::null_mut();
@@ -438,7 +448,10 @@ mod native {
                     (self.close_operation)(operation);
                 }
                 let error = hcs_error("HcsCreateComputeSystem", create_result, "");
-                return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
+                return Err(with_cleanup(
+                    error,
+                    self.revoke_access_paths(&id, &granted_paths),
+                ));
             }
             if system.is_null() {
                 unsafe {
@@ -447,27 +460,21 @@ mod native {
                 let error = LifecycleError::Operation(
                     "HcsCreateComputeSystem returned a null system handle".into(),
                 );
-                return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
+                return Err(with_cleanup(
+                    error,
+                    self.revoke_access_paths(&id, &granted_paths),
+                ));
             }
             if let Err(error) = self.wait(operation, "HcsCreateComputeSystem") {
                 unsafe {
                     (self.close_compute_system)(system);
                 }
-                return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
+                return Err(with_cleanup(
+                    error,
+                    self.revoke_access_paths(&id, &granted_paths),
+                ));
             }
-            Ok(system)
-        }
-
-        fn revoke_after_failure(
-            &self,
-            id: &[u16],
-            disk_path: Option<&[u16]>,
-            error: LifecycleError,
-        ) -> LifecycleError {
-            match disk_path {
-                Some(disk_path) => with_cleanup(error, self.revoke_access(id, disk_path)),
-                None => error,
-            }
+            Ok((system, granted_paths))
         }
 
         fn revoke_access(&self, id: &[u16], disk_path: &[u16]) -> Result<(), LifecycleError> {
@@ -479,6 +486,25 @@ mod native {
                     "HcsRevokeVmAccess failed with HRESULT 0x{:08X}",
                     result as u32
                 )))
+            }
+        }
+
+        fn revoke_access_paths(&self, id: &[u16], paths: &[PathBuf]) -> Result<(), LifecycleError> {
+            let mut errors = Vec::new();
+            for path in paths {
+                match path_as_str(path, "HCS boot artifact path must be valid Unicode") {
+                    Ok(path) => {
+                        if let Err(error) = self.revoke_access(id, &wide(path)) {
+                            errors.push(format!("{path}: {error}"));
+                        }
+                    }
+                    Err(error) => errors.push(format!("{}: {error}", path.display())),
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(LifecycleError::Cleanup(errors.join("; ")))
             }
         }
 
@@ -512,7 +538,7 @@ mod native {
     struct VmEntry {
         config: VmConfig,
         system: Option<usize>,
-        granted_access: bool,
+        granted_paths: Vec<PathBuf>,
         state: VmState,
     }
 
@@ -565,14 +591,13 @@ mod native {
             if self.systems.contains_key(&config.name) {
                 return Err(LifecycleError::AlreadyExists(config.name));
             }
-            let system = self.api.create_system(&config)?;
-            let granted_access = config.boot_disk_path.is_some();
+            let (system, granted_paths) = self.api.create_system(&config)?;
             self.systems.insert(
                 config.name.clone(),
                 VmEntry {
                     config,
                     system: Some(system as usize),
-                    granted_access,
+                    granted_paths,
                     state: VmState::Created,
                 },
             );
@@ -592,8 +617,9 @@ mod native {
                 });
             }
             if entry.system.is_none() {
-                entry.system = Some(self.api.create_system(&entry.config)? as usize);
-                entry.granted_access = entry.config.boot_disk_path.is_some();
+                let (system, granted_paths) = self.api.create_system(&entry.config)?;
+                entry.system = Some(system as usize);
+                entry.granted_paths = granted_paths;
             }
             let system = entry.system.ok_or_else(|| {
                 LifecycleError::Operation("HCS system handle was not created".into())
@@ -638,9 +664,10 @@ mod native {
             }
             entry.system = None;
             entry.state = VmState::Stopped;
-            if entry.granted_access {
-                self.api.revoke_for_config(&entry.config)?;
-                entry.granted_access = false;
+            if !entry.granted_paths.is_empty() {
+                self.api
+                    .revoke_access_paths(&wide(&entry.config.name), &entry.granted_paths)?;
+                entry.granted_paths.clear();
             }
             Ok(VmState::Stopped)
         }
@@ -649,6 +676,16 @@ mod native {
             self.systems
                 .get(name)
                 .map(|entry| entry.state)
+                .ok_or_else(|| LifecycleError::NotFound(name.to_string()))
+        }
+
+        pub(crate) fn console_pipe_path(
+            &self,
+            name: &str,
+        ) -> Result<Option<std::path::PathBuf>, LifecycleError> {
+            self.systems
+                .get(name)
+                .map(|entry| entry.config.console_pipe_path.clone())
                 .ok_or_else(|| LifecycleError::NotFound(name.to_string()))
         }
 
@@ -679,9 +716,10 @@ mod native {
                 entry.system = None;
                 entry.state = VmState::Stopped;
             }
-            if entry.granted_access {
-                self.api.revoke_for_config(&entry.config)?;
-                entry.granted_access = false;
+            if !entry.granted_paths.is_empty() {
+                self.api
+                    .revoke_access_paths(&wide(&entry.config.name), &entry.granted_paths)?;
+                entry.granted_paths.clear();
             }
             self.systems.remove(name);
             Ok(())
@@ -696,8 +734,11 @@ mod native {
                         (self.api.close_compute_system)(system as HcsHandle);
                     }
                 }
-                if entry.granted_access {
-                    if let Err(error) = self.api.revoke_for_config(&entry.config) {
+                if !entry.granted_paths.is_empty() {
+                    if let Err(error) = self
+                        .api
+                        .revoke_access_paths(&wide(name), &entry.granted_paths)
+                    {
                         eprintln!(
                             "Rux could not revoke HCS boot disk access for VM '{name}': {error}"
                         );
@@ -711,16 +752,21 @@ mod native {
         value.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    impl HcsApi {
-        fn revoke_for_config(&self, config: &VmConfig) -> Result<(), LifecycleError> {
-            let disk_path = config.boot_disk_path.as_ref().ok_or_else(|| {
-                LifecycleError::Cleanup("HCS VM has no boot disk to revoke".into())
-            })?;
-            let disk_path = disk_path.to_str().ok_or_else(|| {
-                LifecycleError::Cleanup("HCS boot disk path is not valid Unicode".into())
-            })?;
-            self.revoke_access(&wide(&config.name), &wide(disk_path))
+    pub(super) fn vm_access_paths(config: &VmConfig) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for path in [
+            config.boot_disk_path.as_ref(),
+            config.kernel_path.as_ref(),
+            config.initrd_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
         }
+        paths
     }
 
     unsafe fn read_result_document(document: *const u16) -> String {
@@ -913,5 +959,27 @@ mod tests {
         assert!(message.contains("operation error: VM operation failed:"));
         assert!(message.contains("0x8007000D"));
         assert!(message.contains("cleanup error: VM operation failed: close failed"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn direct_boot_grants_access_to_kernel_and_initrd() {
+        let config = VmConfig {
+            name: "rux-direct-boot".into(),
+            cpus: 2,
+            memory_mb: 1024,
+            boot_disk_path: None,
+            kernel_path: Some(PathBuf::from(r"C:\Rux\linux")),
+            initrd_path: Some(PathBuf::from(r"C:\Rux\initrd")),
+            kernel_cmdline: None,
+            console_pipe_path: Some(PathBuf::from(r"\\.\pipe\rux-test")),
+        };
+        assert_eq!(
+            native::vm_access_paths(&config),
+            [
+                PathBuf::from(r"C:\Rux\linux"),
+                PathBuf::from(r"C:\Rux\initrd")
+            ]
+        );
     }
 }

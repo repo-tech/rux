@@ -37,6 +37,32 @@ impl HostComputeSystemBackend {
             hcs: None,
         }
     }
+
+    /// Returns the serial console named-pipe path for a guest, if known.
+    ///
+    /// The HCS backend currently tracks guests in this process only.
+    pub fn console_pipe_path(
+        &self,
+        name: &str,
+    ) -> Result<Option<std::path::PathBuf>, LifecycleError> {
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_ref()
+                .ok_or(LifecycleError::NotInitialized)?
+                .console_pipe_path(name)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
 }
 
 impl Default for WindowsHypervisorPlatformBackend {
