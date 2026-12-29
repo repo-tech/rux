@@ -1,9 +1,11 @@
 use clap::{Parser, Subcommand};
 use rux_core::{CapabilityStatus, DoctorCheck, Platform};
-use rux_hypervisor::HypervisorBackend;
-use rux_platform_windows::HostComputeSystemBackend;
+use rux_hypervisor::{HypervisorBackend, VmConfig};
 use rux_platform_windows::WindowsHypervisorPlatformBackend;
 use rux_platform_windows::WindowsPlatform;
+use rux_platform_windows::{HcsSerialListener, HostComputeSystemBackend};
+use std::io::Write;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(name = "rux", version, about = "Rust-native Linux runtime for Windows")]
@@ -32,6 +34,11 @@ enum Commands {
         #[command(subcommand)]
         command: DistroCommands,
     },
+    /// Run a Linux direct-boot guest with a serial shell.
+    Guest {
+        #[command(subcommand)]
+        command: GuestCommands,
+    },
     /// Kernel artifact operations.
     Kernel {
         #[command(subcommand)]
@@ -59,12 +66,52 @@ enum DistroCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum GuestCommands {
+    /// Boot a supplied Linux kernel/initramfs and open its serial Bash shell.
+    Run {
+        /// Linux kernel image accepted by HCS LinuxKernelDirect.
+        #[arg(long)]
+        kernel: std::path::PathBuf,
+        /// Initramfs containing a Linux guest and the Rux serial-ready marker.
+        #[arg(long)]
+        initrd: std::path::PathBuf,
+        /// Unique HCS VM name.
+        #[arg(long)]
+        name: String,
+        /// Optional command to execute instead of starting an interactive shell.
+        #[arg(long)]
+        command: Option<String>,
+        /// Number of virtual CPUs.
+        #[arg(long, default_value_t = 2)]
+        cpus: u32,
+        /// Guest memory in MiB.
+        #[arg(long, default_value_t = 2048)]
+        memory_mb: u32,
+        /// Deadline for console connection and guest readiness.
+        #[arg(long, default_value_t = 120)]
+        timeout_seconds: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum KernelCommands {
     /// Verify a local kernel file and print its SHA-256 checksum.
     Verify {
         /// Path to the Linux kernel image.
         #[arg(long)]
         path: std::path::PathBuf,
+    },
+    /// Build a systemd-based initramfs from a verified Ubuntu LTS rootfs archive.
+    BuildUbuntuInitrd {
+        /// Ubuntu root filesystem tar.gz archive.
+        #[arg(long)]
+        rootfs: std::path::PathBuf,
+        /// Independently obtained SHA-256 for the rootfs archive.
+        #[arg(long)]
+        sha256: String,
+        /// New initramfs output path (must not already exist).
+        #[arg(long)]
+        output: std::path::PathBuf,
     },
 }
 
@@ -91,10 +138,131 @@ fn main() -> anyhow::Result<()> {
         Commands::Status => status()?,
         Commands::Backend { command } => backend(command)?,
         Commands::Distro { command } => distro(command)?,
+        Commands::Guest { command } => guest(command)?,
         Commands::Kernel { command } => kernel(command)?,
         Commands::Api { command } => api(command)?,
     }
     Ok(())
+}
+
+fn guest(command: GuestCommands) -> anyhow::Result<()> {
+    match command {
+        GuestCommands::Run {
+            kernel,
+            initrd,
+            name,
+            command,
+            cpus,
+            memory_mb,
+            timeout_seconds,
+        } => run_guest(
+            kernel,
+            initrd,
+            name,
+            command,
+            cpus,
+            memory_mb,
+            timeout_seconds,
+        ),
+    }
+}
+
+fn run_guest(
+    kernel: std::path::PathBuf,
+    initrd: std::path::PathBuf,
+    name: String,
+    command: Option<String>,
+    cpus: u32,
+    memory_mb: u32,
+    timeout_seconds: u64,
+) -> anyhow::Result<()> {
+    if timeout_seconds == 0 || timeout_seconds > 3600 {
+        anyhow::bail!("--timeout-seconds must be between 1 and 3600");
+    }
+    let pipe_path = std::path::PathBuf::from(format!(
+        r"\\.\pipe\rux-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let listener = HcsSerialListener::bind(&pipe_path)?;
+    let mut backend = HostComputeSystemBackend::new();
+    backend
+        .initialize()
+        .map_err(|error| anyhow::anyhow!("could not initialize the HCS backend: {error}"))?;
+    let config = VmConfig {
+        name: name.clone(),
+        cpus,
+        memory_mb,
+        boot_disk_path: None,
+        kernel_path: Some(kernel),
+        initrd_path: Some(initrd),
+        kernel_cmdline: None,
+        console_pipe_path: Some(pipe_path),
+    };
+    backend
+        .create_vm(config)
+        .map_err(|error| anyhow::anyhow!("could not create HCS guest '{name}': {error}"))?;
+
+    let timeout = Duration::from_secs(timeout_seconds);
+    let session_result = match backend.start_vm(&name) {
+        Ok(_) => {
+            let result = (|| {
+                let startup_deadline = std::time::Instant::now() + timeout;
+                let mut console = listener.accept(remaining_until(startup_deadline)?)?;
+                let boot_log = console.wait_ready(remaining_until(startup_deadline)?)?;
+                if !boot_log.is_empty() {
+                    eprint!("{}", String::from_utf8_lossy(&boot_log));
+                }
+                if let Some(command) = command {
+                    let output = console.execute(&command, timeout)?;
+                    std::io::stdout().lock().write_all(&output.stdout)?;
+                    if output.exit_code != 0 {
+                        anyhow::bail!("guest command exited with status {}", output.exit_code);
+                    }
+                    Ok(())
+                } else {
+                    console.interactive().map_err(anyhow::Error::from)
+                }
+            })();
+            result
+        }
+        Err(error) => Err(anyhow::anyhow!(
+            "could not start HCS guest '{name}': {error}"
+        )),
+    };
+
+    let mut cleanup_errors = Vec::new();
+    if matches!(backend.status(&name), Ok(rux_hypervisor::VmState::Running)) {
+        if let Err(error) = backend.stop_vm(&name) {
+            cleanup_errors.push(format!("stop failed: {error}"));
+        }
+    }
+    if let Err(error) = backend.delete_vm(&name) {
+        cleanup_errors.push(format!("delete failed: {error}"));
+    }
+
+    match (session_result, cleanup_errors.is_empty()) {
+        (Ok(()), true) => Ok(()),
+        (Ok(()), false) => anyhow::bail!(
+            "guest session completed, but cleanup failed: {}",
+            cleanup_errors.join("; ")
+        ),
+        (Err(error), true) => Err(error),
+        (Err(error), false) => Err(anyhow::anyhow!(
+            "{error}; cleanup also failed: {}",
+            cleanup_errors.join("; ")
+        )),
+    }
+}
+
+fn remaining_until(deadline: std::time::Instant) -> anyhow::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("guest did not become ready before --timeout-seconds expired");
+    }
+    Ok(remaining)
 }
 
 fn doctor() -> anyhow::Result<()> {
@@ -235,6 +403,20 @@ fn kernel(command: KernelCommands) -> anyhow::Result<()> {
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             println!("path={}", path.display());
             println!("sha256={checksum}");
+        }
+        KernelCommands::BuildUbuntuInitrd {
+            rootfs,
+            sha256,
+            output,
+        } => {
+            let info = rux_kernel::build_ubuntu_initramfs(&rootfs, &sha256, &output)?;
+            println!(
+                "Ubuntu {} initramfs built at {} (source SHA-256: {})",
+                info.version,
+                output.display(),
+                info.sha256
+            );
+            println!("Checksum validation does not establish artifact provenance.");
         }
     }
     Ok(())

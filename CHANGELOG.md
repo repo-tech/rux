@@ -46,18 +46,32 @@
   caller-supplied bootable VHDX.
 - HCS boot-disk access grants with revocation on shutdown, deletion, failed
   creation cleanup, and backend drop.
-- HCS Linux direct-boot configuration and serial-console device wiring
-  foundations.
+- HCS Linux direct-boot configuration with Linux serial-driver kernel arguments.
+- HCS serial console readiness detection, framed guest command execution, and
+  interactive serial shell support.
+- `rux guest run` for supplied kernel/initramfs artifacts.
+- Ubuntu LTS rootfs archive checksum and userspace validation, hard-link
+  preservation, and systemd/serial-getty initramfs generation.
+- `rux kernel build-ubuntu-initrd` for building that initramfs from an
+  independently verified Ubuntu base archive.
 
 ### Not verified
 
 - Linux direct boot and guest command execution remain unverified. Current HCS
-  tests use synthetic inputs and do not start a VM. No verified Ubuntu
-  userspace/kernel artifacts or guest console client are present.
-- The available Windows host reports firmware virtualization and VM monitor
-  extensions unavailable, and HCS inspection requires elevated or Hyper-V
-  Administrators access. No VM boot was attempted; no Ubuntu, APT, Docker, or
-  Linux guest compatibility is claimed.
+  and initramfs tests use synthetic inputs and do not start a VM. A locally
+  prepared Ubuntu 24.04.5 rootfs was authenticated and used to validate
+  initramfs generation, but no HCS-compatible kernel has been verified.
+- The Windows host shows virtualization enabled in Task Manager and has an
+  active hypervisor/WSL2 stack. The current process lacks elevation and
+  Hyper-V Administrators membership. One real HCS create attempt returned
+  `0x8037011B`, decoded by Windows as insufficient HCS privileges;
+  optional-feature and BCD states remain unknown. No guest boot was completed;
+  no Ubuntu, APT, Docker, or Linux guest compatibility is claimed.
+- The generated initramfs runs the supplied Ubuntu userspace from guest memory;
+  persistent distro storage and full PTY support are not implemented.
+- The builder has been exercised against a local Ubuntu 24.04.5 rootfs staged
+  from Canonical's signed Base archive and signed Noble APT packages. This
+  validates archive generation only; it is not evidence of an HCS guest boot.
 
 ### Fixed
 

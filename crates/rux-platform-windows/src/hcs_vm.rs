@@ -28,8 +28,11 @@ pub(super) fn build_compute_system_configuration(
         let kernel_cmdline = config
             .kernel_cmdline
             .as_deref()
-            .unwrap_or("console=ttyS0,115200 rdinit=/init panic=-1");
-        if !kernel_cmdline.contains("console=ttyS0") {
+            .unwrap_or("8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200 rdinit=/init panic=-1");
+        if !kernel_cmdline
+            .split_ascii_whitespace()
+            .any(|argument| argument == "console=ttyS0" || argument.starts_with("console=ttyS0,"))
+        {
             return Err(LifecycleError::InvalidConfiguration(
                 "Linux direct boot command line must enable console=ttyS0".into(),
             ));
@@ -127,6 +130,26 @@ fn path_as_str<'a>(path: &'a Path, error: &str) -> Result<&'a str, LifecycleErro
         .ok_or_else(|| LifecycleError::InvalidConfiguration(error.into()))
 }
 
+fn hcs_error(action: &str, result: i32, details: &str) -> LifecycleError {
+    let details = if details.is_empty() {
+        String::new()
+    } else {
+        format!(": {details}")
+    };
+    let message = format!(
+        "{action} failed with HRESULT 0x{:08X}{details}",
+        result as u32
+    );
+    if matches!(result as u32, 0x8007_0005 | 0x8037_011B) {
+        LifecycleError::PrivilegeRequired(format!(
+            "{message}. Run from an elevated process or add the signed-in user to the \
+             Hyper-V Administrators group, then sign out and back in."
+        ))
+    } else {
+        LifecycleError::Operation(message)
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn validate_boot_disk(path: &Path) -> Result<PathBuf, LifecycleError> {
     if !path.is_file() {
@@ -170,7 +193,8 @@ fn validate_boot_file(path: &Path, label: &str) -> Result<PathBuf, LifecycleErro
 #[cfg(target_os = "windows")]
 mod native {
     use super::{
-        build_compute_system_configuration, path_as_str, validate_boot_disk, validate_boot_file,
+        build_compute_system_configuration, hcs_error, path_as_str, validate_boot_disk,
+        validate_boot_file,
     };
     use rux_hypervisor::{LifecycleError, VmConfig, VmState};
     use std::collections::BTreeMap;
@@ -397,15 +421,6 @@ mod native {
                 )
             };
             if create_result != 0 {
-                let cleanup = if system.is_null() {
-                    Ok(())
-                } else {
-                    self.run_system_operation(
-                        system,
-                        "HcsTerminateComputeSystem after failed creation",
-                        self.terminate_compute_system,
-                    )
-                };
                 if !system.is_null() {
                     unsafe {
                         (self.close_compute_system)(system);
@@ -414,10 +429,7 @@ mod native {
                 unsafe {
                     (self.close_operation)(operation);
                 }
-                let error = with_cleanup(
-                    hcs_error("HcsCreateComputeSystem", create_result, ""),
-                    cleanup,
-                );
+                let error = hcs_error("HcsCreateComputeSystem", create_result, "");
                 return Err(self.revoke_after_failure(&id, disk_path.as_deref(), error));
             }
             if system.is_null() {
@@ -711,18 +723,6 @@ mod native {
         }
     }
 
-    fn hcs_error(action: &str, result: i32, details: &str) -> LifecycleError {
-        let details = if details.is_empty() {
-            String::new()
-        } else {
-            format!(": {details}")
-        };
-        LifecycleError::Operation(format!(
-            "{action} failed with HRESULT 0x{:08X}{details}",
-            result as u32
-        ))
-    }
-
     fn with_cleanup(error: LifecycleError, cleanup: Result<(), LifecycleError>) -> LifecycleError {
         match cleanup {
             Ok(()) => error,
@@ -748,7 +748,25 @@ pub(super) use native::HcsVmBackend;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rux_hypervisor::VmConfig;
+    use rux_hypervisor::{LifecycleError, VmConfig};
+
+    #[test]
+    fn maps_hcs_access_denials_to_actionable_privilege_errors() {
+        for result in [0x8007_0005u32, 0x8037_011Bu32] {
+            let error = hcs_error("HcsCreateComputeSystem", result as i32, "");
+            match error {
+                LifecycleError::PrivilegeRequired(message) => {
+                    assert!(message.contains("Hyper-V Administrators"));
+                    assert!(message.contains(&format!("0x{result:08X}")));
+                }
+                other => panic!("expected actionable privilege error, got {other}"),
+            }
+        }
+        assert!(matches!(
+            hcs_error("HcsStartComputeSystem", 0x8007_0006u32 as i32, ""),
+            LifecycleError::Operation(_)
+        ));
+    }
 
     #[test]
     fn generated_hcs_document_has_uefi_disk_and_resource_settings() {

@@ -3,6 +3,8 @@ use rux_hypervisor::{
     BackendCapabilities as HypervisorCapabilities, BackendKind as HypervisorKind,
     HypervisorBackend, LifecycleError, VmConfig, VmState,
 };
+mod console;
+pub use console::{GuestCommandOutput, HcsSerialConsole, HcsSerialListener};
 #[cfg(any(target_os = "windows", test))]
 mod hcs_vm;
 
