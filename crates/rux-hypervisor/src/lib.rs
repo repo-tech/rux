@@ -3,6 +3,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub const DEFAULT_GUEST_CPUS: u32 = 1;
+pub const DEFAULT_GUEST_MEMORY_MB: u32 = 512;
+pub const MIN_GUEST_MEMORY_MB: u32 = 512;
+pub const MAX_GUEST_MEMORY_MB: u32 = 2048;
+pub const DEFAULT_STARTUP_TIMEOUT_SECONDS: u64 = 120;
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECONDS: u64 = 15;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmConfig {
     pub name: String,
@@ -39,10 +46,10 @@ impl VmConfig {
                 "VM CPU count must be between 1 and 64".to_string(),
             ));
         }
-        if !(128..=32768).contains(&self.memory_mb) {
-            return Err(LifecycleError::InvalidConfiguration(
-                "VM memory must be between 128 and 32768 MB".to_string(),
-            ));
+        if !(MIN_GUEST_MEMORY_MB..=MAX_GUEST_MEMORY_MB).contains(&self.memory_mb) {
+            return Err(LifecycleError::InvalidConfiguration(format!(
+                "VM memory must be between {MIN_GUEST_MEMORY_MB} and {MAX_GUEST_MEMORY_MB} MB"
+            )));
         }
         let direct_boot_fields = [
             self.kernel_path.is_some(),
@@ -330,7 +337,7 @@ mod tests {
             Err(LifecycleError::AlreadyExists(_))
         ));
         let mut invalid = valid_config();
-        invalid.memory_mb = 127;
+        invalid.memory_mb = MIN_GUEST_MEMORY_MB - 1;
         assert!(matches!(
             backend.create_vm(invalid),
             Err(LifecycleError::InvalidConfiguration(_))
@@ -346,7 +353,7 @@ mod tests {
             Err(LifecycleError::InvalidConfiguration(_))
         ));
         config.cpus = 2;
-        config.memory_mb = 32769;
+        config.memory_mb = MAX_GUEST_MEMORY_MB + 1;
         assert!(matches!(
             config.validate(),
             Err(LifecycleError::InvalidConfiguration(_))

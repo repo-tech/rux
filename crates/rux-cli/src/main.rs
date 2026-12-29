@@ -1,6 +1,9 @@
 use clap::{Parser, Subcommand};
 use rux_core::{CapabilityStatus, DoctorCheck, Platform};
-use rux_hypervisor::{HypervisorBackend, VmConfig};
+use rux_hypervisor::{
+    HypervisorBackend, VmConfig, DEFAULT_GUEST_CPUS, DEFAULT_GUEST_MEMORY_MB,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECONDS, DEFAULT_STARTUP_TIMEOUT_SECONDS,
+};
 use rux_platform_windows::WindowsHypervisorPlatformBackend;
 use rux_platform_windows::WindowsPlatform;
 use rux_platform_windows::{HcsSerialListener, HostComputeSystemBackend};
@@ -82,14 +85,17 @@ enum GuestCommands {
         #[arg(long)]
         command: Option<String>,
         /// Number of virtual CPUs.
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = DEFAULT_GUEST_CPUS)]
         cpus: u32,
         /// Guest memory in MiB.
-        #[arg(long, default_value_t = 2048)]
+        #[arg(long, default_value_t = DEFAULT_GUEST_MEMORY_MB)]
         memory_mb: u32,
         /// Deadline for console connection and guest readiness.
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECONDS)]
         timeout_seconds: u64,
+        /// Deadline for graceful shutdown and forced termination fallback.
+        #[arg(long, default_value_t = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)]
+        shutdown_timeout_seconds: u64,
     },
 }
 
@@ -155,7 +161,8 @@ fn guest(command: GuestCommands) -> anyhow::Result<()> {
             cpus,
             memory_mb,
             timeout_seconds,
-        } => run_guest(
+            shutdown_timeout_seconds,
+        } => run_guest(GuestRunOptions {
             kernel,
             initrd,
             name,
@@ -163,11 +170,12 @@ fn guest(command: GuestCommands) -> anyhow::Result<()> {
             cpus,
             memory_mb,
             timeout_seconds,
-        ),
+            shutdown_timeout_seconds,
+        }),
     }
 }
 
-fn run_guest(
+struct GuestRunOptions {
     kernel: std::path::PathBuf,
     initrd: std::path::PathBuf,
     name: String,
@@ -175,10 +183,27 @@ fn run_guest(
     cpus: u32,
     memory_mb: u32,
     timeout_seconds: u64,
-) -> anyhow::Result<()> {
+    shutdown_timeout_seconds: u64,
+}
+
+fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
+    let GuestRunOptions {
+        kernel,
+        initrd,
+        name,
+        command,
+        cpus,
+        memory_mb,
+        timeout_seconds,
+        shutdown_timeout_seconds,
+    } = options;
     if timeout_seconds == 0 || timeout_seconds > 3600 {
         anyhow::bail!("--timeout-seconds must be between 1 and 3600");
     }
+    if shutdown_timeout_seconds == 0 || shutdown_timeout_seconds > 300 {
+        anyhow::bail!("--shutdown-timeout-seconds must be between 1 and 300");
+    }
+    let startup_deadline = std::time::Instant::now() + Duration::from_secs(timeout_seconds);
     let pipe_path = std::path::PathBuf::from(format!(
         r"\\.\pipe\rux-{name}-{}-{}",
         std::process::id(),
@@ -202,21 +227,28 @@ fn run_guest(
         console_pipe_path: Some(pipe_path),
     };
     backend
-        .create_vm(config)
+        .create_vm_with_timeout(config, remaining_until(startup_deadline)?)
         .map_err(|error| anyhow::anyhow!("could not create HCS guest '{name}': {error}"))?;
 
-    let timeout = Duration::from_secs(timeout_seconds);
-    let session_result = match backend.start_vm(&name) {
+    let start_result = remaining_until(startup_deadline).and_then(|remaining| {
+        backend
+            .start_vm_with_timeout(&name, remaining)
+            .map_err(anyhow::Error::from)
+    });
+    let session_result = match start_result {
         Ok(_) => {
             let result = (|| {
-                let startup_deadline = std::time::Instant::now() + timeout;
                 let mut console = listener.accept(remaining_until(startup_deadline)?)?;
                 let boot_log = console.wait_ready(remaining_until(startup_deadline)?)?;
+                eprintln!(
+                    "guest_ready_after_ms={}",
+                    startup_deadline.elapsed().as_millis()
+                );
                 if !boot_log.is_empty() {
                     eprint!("{}", String::from_utf8_lossy(&boot_log));
                 }
                 if let Some(command) = command {
-                    let output = console.execute(&command, timeout)?;
+                    let output = console.execute(&command, Duration::from_secs(timeout_seconds))?;
                     std::io::stdout().lock().write_all(&output.stdout)?;
                     if output.exit_code != 0 {
                         anyhow::bail!("guest command exited with status {}", output.exit_code);
@@ -235,8 +267,16 @@ fn run_guest(
 
     let mut cleanup_errors = Vec::new();
     if matches!(backend.status(&name), Ok(rux_hypervisor::VmState::Running)) {
-        if let Err(error) = backend.stop_vm(&name) {
+        let shutdown_started = std::time::Instant::now();
+        if let Err(error) =
+            backend.stop_vm_with_timeout(&name, Duration::from_secs(shutdown_timeout_seconds))
+        {
             cleanup_errors.push(format!("stop failed: {error}"));
+        } else {
+            eprintln!(
+                "guest_shutdown_after_ms={}",
+                shutdown_started.elapsed().as_millis()
+            );
         }
     }
     if let Err(error) = backend.delete_vm(&name) {

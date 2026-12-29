@@ -8,7 +8,7 @@ Windows CLI
        -> mock backend (tests)
   -> LinuxKernelDirect + caller-provided kernel/initramfs
   -> HCS COM1 named pipe
-  -> Ubuntu userspace shell (only when the supplied initramfs provides it)
+  -> supplied userspace shell (only when the supplied initramfs provides it)
 ```
 
 ## HCS boot path
@@ -40,12 +40,16 @@ the guest's serial getty and return its output and exit status.
 
 The Ubuntu initramfs builder adds an init script, systemd, an auto-login serial
 getty, and Rux readiness markers to a caller-provided, checksum-verified Ubuntu
-rootfs archive. These host-side checks and synthetic tests do not prove the
-kernel can boot under HCS or that the guest reaches userspace.
+rootfs archive. Rux does not currently supply its own kernel or root filesystem
+build. These host-side checks and synthetic tests do not prove the kernel can
+boot under HCS or that the guest reaches userspace.
+
+WSL has no runtime role. Three optional benchmark scripts invoke `wsl.exe` to
+capture a comparison baseline; see [the WSL audit](wsl-independence.md).
 
 ## Current boundaries
 
-- No real Ubuntu guest boot has been verified.
+- No real Linux guest boot has been verified.
 - The Ubuntu netboot `linux` and `initrd` pair is installer media. Ubuntu's
   documented netboot flow uses it to start an installer and fetch an ISO; it is
   not the installed root filesystem expected by Rux's serial shell workflow.

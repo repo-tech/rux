@@ -1,8 +1,10 @@
 use rux_core::{BackendKind, Platform, PlatformCapabilities, RuxError, RuxErrorKind};
 use rux_hypervisor::{
     BackendCapabilities as HypervisorCapabilities, BackendKind as HypervisorKind,
-    HypervisorBackend, LifecycleError, VmConfig, VmState,
+    HypervisorBackend, LifecycleError, VmConfig, VmState, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    DEFAULT_STARTUP_TIMEOUT_SECONDS,
 };
+use std::time::Duration;
 mod console;
 pub use console::{GuestCommandOutput, HcsSerialConsole, HcsSerialListener};
 #[cfg(any(target_os = "windows", test))]
@@ -63,6 +65,92 @@ impl HostComputeSystemBackend {
             ))
         }
     }
+
+    pub fn create_vm_with_timeout(
+        &mut self,
+        config: VmConfig,
+        timeout: Duration,
+    ) -> Result<VmState, LifecycleError> {
+        let timeout_ms = timeout_to_ms(timeout)?;
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .create(config, timeout_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (config, timeout_ms);
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
+
+    pub fn start_vm_with_timeout(
+        &mut self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<VmState, LifecycleError> {
+        let timeout_ms = timeout_to_ms(timeout)?;
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .start(name, timeout_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (name, timeout_ms);
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
+
+    pub fn stop_vm_with_timeout(
+        &mut self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<VmState, LifecycleError> {
+        let timeout_ms = timeout_to_ms(timeout)?;
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .stop(name, timeout_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (name, timeout_ms);
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
+}
+
+fn timeout_to_ms(timeout: Duration) -> Result<u32, LifecycleError> {
+    u32::try_from(timeout.as_millis())
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            LifecycleError::InvalidConfiguration(
+                "HCS operation timeout must be between 1 ms and 49 days".into(),
+            )
+        })
 }
 
 impl Default for WindowsHypervisorPlatformBackend {
@@ -449,63 +537,15 @@ impl HypervisorBackend for HostComputeSystemBackend {
     }
 
     fn create_vm(&mut self, config: VmConfig) -> Result<VmState, LifecycleError> {
-        if !self.initialized {
-            return Err(LifecycleError::NotInitialized);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hcs
-                .as_mut()
-                .ok_or(LifecycleError::NotInitialized)?
-                .create(config)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = config;
-            Err(LifecycleError::UnsupportedHost(
-                "Host Compute System requires Windows".into(),
-            ))
-        }
+        self.create_vm_with_timeout(config, Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECONDS))
     }
 
     fn start_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
-        if !self.initialized {
-            return Err(LifecycleError::NotInitialized);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hcs
-                .as_mut()
-                .ok_or(LifecycleError::NotInitialized)?
-                .start(name)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = name;
-            Err(LifecycleError::UnsupportedHost(
-                "Host Compute System requires Windows".into(),
-            ))
-        }
+        self.start_vm_with_timeout(name, Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECONDS))
     }
 
     fn stop_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
-        if !self.initialized {
-            return Err(LifecycleError::NotInitialized);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hcs
-                .as_mut()
-                .ok_or(LifecycleError::NotInitialized)?
-                .stop(name)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = name;
-            Err(LifecycleError::UnsupportedHost(
-                "Host Compute System requires Windows".into(),
-            ))
-        }
+        self.stop_vm_with_timeout(name, Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECONDS))
     }
 
     fn status(&self, name: &str) -> Result<VmState, LifecycleError> {
@@ -706,7 +746,7 @@ mod tests {
                 backend.create_vm(VmConfig {
                     name: "test-vm".into(),
                     cpus: 1,
-                    memory_mb: 128,
+                    memory_mb: 512,
                     boot_disk_path: None,
                     kernel_path: None,
                     initrd_path: None,
@@ -727,7 +767,7 @@ mod tests {
         let config = VmConfig {
             name: "rux-phase2-test".to_string(),
             cpus: 1,
-            memory_mb: 128,
+            memory_mb: 512,
             boot_disk_path: None,
             kernel_path: None,
             initrd_path: None,

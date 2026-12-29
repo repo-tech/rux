@@ -149,6 +149,10 @@ fn hcs_error(action: &str, result: i32, details: &str) -> LifecycleError {
     }
 }
 
+fn has_hresult(error: &LifecycleError, expected: u32) -> bool {
+    error.to_string().contains(&format!("0x{expected:08X}"))
+}
+
 fn with_cleanup(error: LifecycleError, cleanup: Result<(), LifecycleError>) -> LifecycleError {
     match cleanup {
         Ok(()) => error,
@@ -201,8 +205,8 @@ fn validate_boot_file(path: &Path, label: &str) -> Result<PathBuf, LifecycleErro
 #[cfg(target_os = "windows")]
 mod native {
     use super::{
-        build_compute_system_configuration, hcs_error, path_as_str, validate_boot_disk,
-        validate_boot_file, with_cleanup,
+        build_compute_system_configuration, has_hresult, hcs_error, path_as_str,
+        validate_boot_disk, validate_boot_file, with_cleanup,
     };
     use rux_hypervisor::{LifecycleError, VmConfig, VmState};
     use std::collections::BTreeMap;
@@ -226,7 +230,7 @@ mod native {
     type CloseComputeSystem = unsafe extern "system" fn(HcsHandle);
     type VmFileAccess = unsafe extern "system" fn(*const u16, *const u16) -> i32;
 
-    const OPERATION_TIMEOUT_MS: u32 = 120_000;
+    const DEFAULT_SHUTDOWN_TIMEOUT_MS: u32 = 15_000;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -347,11 +351,15 @@ mod native {
             }
         }
 
-        fn wait(&self, operation: HcsHandle, action: &str) -> Result<(), LifecycleError> {
+        fn wait(
+            &self,
+            operation: HcsHandle,
+            action: &str,
+            timeout_ms: u32,
+        ) -> Result<(), LifecycleError> {
             let mut result_document = std::ptr::null_mut();
-            let result = unsafe {
-                (self.wait_for_operation)(operation, OPERATION_TIMEOUT_MS, &mut result_document)
-            };
+            let result =
+                unsafe { (self.wait_for_operation)(operation, timeout_ms, &mut result_document) };
             let details = unsafe { read_result_document(result_document) };
             if !result_document.is_null() {
                 unsafe {
@@ -371,6 +379,7 @@ mod native {
         fn create_system(
             &self,
             config: &VmConfig,
+            timeout_ms: u32,
         ) -> Result<(HcsHandle, Vec<PathBuf>), LifecycleError> {
             let mut resolved_config = config.clone();
             if let Some(path) = &config.boot_disk_path {
@@ -465,7 +474,7 @@ mod native {
                     self.revoke_access_paths(&id, &granted_paths),
                 ));
             }
-            if let Err(error) = self.wait(operation, "HcsCreateComputeSystem") {
+            if let Err(error) = self.wait(operation, "HcsCreateComputeSystem", timeout_ms) {
                 unsafe {
                     (self.close_compute_system)(system);
                 }
@@ -513,6 +522,7 @@ mod native {
             system: HcsHandle,
             action: &str,
             operation_fn: ComputeSystemOperation,
+            timeout_ms: u32,
         ) -> Result<(), LifecycleError> {
             let operation = self.new_operation()?;
             let result = unsafe { operation_fn(system, operation, std::ptr::null()) };
@@ -522,7 +532,7 @@ mod native {
                 }
                 return Err(hcs_error(action, result, ""));
             }
-            self.wait(operation, action)
+            self.wait(operation, action, timeout_ms)
         }
     }
 
@@ -555,7 +565,11 @@ mod native {
             })
         }
 
-        pub(crate) fn create(&mut self, config: VmConfig) -> Result<VmState, LifecycleError> {
+        pub(crate) fn create(
+            &mut self,
+            config: VmConfig,
+            timeout_ms: u32,
+        ) -> Result<VmState, LifecycleError> {
             let mut config = config;
             config.validate()?;
             if let Some(boot_disk_path) = config.boot_disk_path.as_deref() {
@@ -591,7 +605,7 @@ mod native {
             if self.systems.contains_key(&config.name) {
                 return Err(LifecycleError::AlreadyExists(config.name));
             }
-            let (system, granted_paths) = self.api.create_system(&config)?;
+            let (system, granted_paths) = self.api.create_system(&config, timeout_ms)?;
             self.systems.insert(
                 config.name.clone(),
                 VmEntry {
@@ -604,7 +618,11 @@ mod native {
             Ok(VmState::Created)
         }
 
-        pub(crate) fn start(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+        pub(crate) fn start(
+            &mut self,
+            name: &str,
+            timeout_ms: u32,
+        ) -> Result<VmState, LifecycleError> {
             let entry = self
                 .systems
                 .get_mut(name)
@@ -617,7 +635,7 @@ mod native {
                 });
             }
             if entry.system.is_none() {
-                let (system, granted_paths) = self.api.create_system(&entry.config)?;
+                let (system, granted_paths) = self.api.create_system(&entry.config, timeout_ms)?;
                 entry.system = Some(system as usize);
                 entry.granted_paths = granted_paths;
             }
@@ -628,6 +646,7 @@ mod native {
                 system,
                 "HcsStartComputeSystem",
                 self.api.start_compute_system,
+                timeout_ms,
             ) {
                 entry.state = VmState::Failed;
                 return Err(error);
@@ -636,7 +655,11 @@ mod native {
             Ok(VmState::Running)
         }
 
-        pub(crate) fn stop(&mut self, name: &str) -> Result<VmState, LifecycleError> {
+        pub(crate) fn stop(
+            &mut self,
+            name: &str,
+            timeout_ms: u32,
+        ) -> Result<VmState, LifecycleError> {
             let entry = self
                 .systems
                 .get_mut(name)
@@ -651,13 +674,30 @@ mod native {
             let system = entry.system.ok_or_else(|| {
                 LifecycleError::Operation("running HCS VM has no system handle".into())
             })? as HcsHandle;
-            if let Err(error) = self.api.run_system_operation(
+            let shutdown_result = self.api.run_system_operation(
                 system,
                 "HcsShutDownComputeSystem",
                 self.api.shutdown_compute_system,
-            ) {
-                entry.state = VmState::Failed;
-                return Err(error);
+                timeout_ms,
+            );
+            if let Err(error) = shutdown_result {
+                if has_hresult(&error, 0x8007_0032) {
+                    eprintln!(
+                        "HCS guest '{name}' does not support HcsShutDownComputeSystem; using forced termination"
+                    );
+                    if let Err(terminate_error) = self.api.run_system_operation(
+                        system,
+                        "HcsTerminateComputeSystem shutdown fallback",
+                        self.api.terminate_compute_system,
+                        timeout_ms,
+                    ) {
+                        entry.state = VmState::Failed;
+                        return Err(with_cleanup(error, Err(terminate_error)));
+                    }
+                } else {
+                    entry.state = VmState::Failed;
+                    return Err(error);
+                }
             }
             unsafe {
                 (self.api.close_compute_system)(system);
@@ -708,6 +748,7 @@ mod native {
                         system,
                         "HcsTerminateComputeSystem",
                         self.api.terminate_compute_system,
+                        DEFAULT_SHUTDOWN_TIMEOUT_MS,
                     )?;
                 }
                 unsafe {
@@ -900,7 +941,7 @@ mod tests {
         let mut config = VmConfig {
             name: "rux-test".into(),
             cpus: 1,
-            memory_mb: 128,
+            memory_mb: 512,
             boot_disk_path: None,
             kernel_path: None,
             initrd_path: None,
@@ -924,7 +965,7 @@ mod tests {
         let mut config = VmConfig {
             name: "rux-linux-direct".into(),
             cpus: 1,
-            memory_mb: 256,
+            memory_mb: 512,
             boot_disk_path: None,
             kernel_path: Some(PathBuf::from(r"C:\Rux\vmlinuz-virt")),
             initrd_path: Some(PathBuf::from(r"C:\Rux\initramfs.cpio.gz")),
@@ -959,6 +1000,14 @@ mod tests {
         assert!(message.contains("operation error: VM operation failed:"));
         assert!(message.contains("0x8007000D"));
         assert!(message.contains("cleanup error: VM operation failed: close failed"));
+    }
+
+    #[test]
+    fn recognizes_only_the_unsupported_shutdown_hresult_for_fallback() {
+        let unsupported = hcs_error("HcsShutDownComputeSystem", 0x8007_0032u32 as i32, "");
+        let other = hcs_error("HcsShutDownComputeSystem", 0x8007_0005u32 as i32, "");
+        assert!(has_hresult(&unsupported, 0x8007_0032));
+        assert!(!has_hresult(&other, 0x8007_0032));
     }
 
     #[cfg(target_os = "windows")]

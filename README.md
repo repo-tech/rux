@@ -11,8 +11,9 @@ It uses supported Windows virtualization interfaces and does not wrap WSL, Docke
 Podman, VirtualBox, VMware, or `wsl.exe`.
 
 **Current status:** HCS direct-boot configuration, boot-artifact access
-management, serial-console handling, and an Ubuntu LTS initramfs builder are
-implemented. No Rux-managed Linux boot has been verified yet.
+management, serial-console handling, and a caller-supplied Ubuntu LTS initramfs
+builder are implemented. Rux does not yet ship or build its own Linux kernel or
+minimal root filesystem, and no Rux-managed Linux boot has been verified.
 
 - Portable `HypervisorBackend` lifecycle API
 - Deterministic mock backend
@@ -46,7 +47,8 @@ Docker Engine workloads, and full PTY support are not implemented. Do not claim
 Ubuntu, APT, Docker, or Linux guest compatibility until a real HCS integration
 run passes.
 The released `v0.2.0` binary is the earlier diagnostics/foundation release; the
-HCS lifecycle work is on an unreleased feature branch.
+HCS lifecycle work is on an unreleased feature branch. WSL references are
+audited in [WSL independence](docs/wsl-independence.md).
 
 Rux is not WSL, WSL's frontend, Docker Desktop, a wrapper around `wsl.exe`, or a
 third-party VM launcher.
@@ -91,6 +93,7 @@ cargo run -p rux-cli -- kernel build-ubuntu-initrd `
   --output .\ubuntu-initramfs.cpio.gz
 cargo run -p rux-cli -- guest run --kernel .\vmlinux `
   --initrd .\ubuntu-initramfs.cpio.gz --name rux-ubuntu `
+  --cpus 1 --memory-mb 512 --timeout-seconds 120 `
   --command "cat /etc/os-release && uname -a && bash --version"
 ```
 

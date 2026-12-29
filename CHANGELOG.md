@@ -42,6 +42,12 @@
 
 ### Added
 
+- Configurable HCS create/start/stop timeouts; `rux guest run` now defaults to
+  1 CPU, 512 MiB, a 120 second startup deadline, and a 15 second shutdown
+  deadline (guest memory range 512 MiB–2 GiB).
+- WSL runtime dependency audit documenting the three explicitly opt-in WSL
+  benchmark capture scripts.
+
 - HCS VM create, start, shutdown, status, and delete lifecycle using a
   caller-supplied bootable VHDX.
 - HCS boot-disk access grants with revocation on shutdown, deletion, failed
@@ -78,6 +84,10 @@
   validates archive generation only; it is not evidence of an HCS guest boot.
 
 ### Fixed
+
+- HCS shutdown now falls back to forced termination when the host reports
+  `0x80070032` (`ERROR_NOT_SUPPORTED`), and reports both shutdown and
+  termination errors if the fallback also fails.
 
 - HCS Linux direct boot now emits `LinuxKernelDirect` without a simultaneous
   `Uefi` chipset object; VHDX boot retains its UEFI configuration.
