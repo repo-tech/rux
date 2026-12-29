@@ -10,8 +10,8 @@ Rux is an independent, Rust-native Linux runtime and management project for Wind
 It uses supported Windows virtualization interfaces and does not wrap WSL, Docker,
 Podman, VirtualBox, VMware, or `wsl.exe`.
 
-**Current status:** HCS VM lifecycle foundation; real Linux boot is not yet
-verified.
+**Current status:** HCS lifecycle and Linux direct-boot configuration
+foundations; real Linux boot is not yet verified.
 
 - Portable `HypervisorBackend` lifecycle API
 - Deterministic mock backend
@@ -19,14 +19,20 @@ verified.
 - Partial WHP partition create/setup/delete integration
 - HCS export and capability probing
 - Process-local HCS VM lifecycle for a caller-supplied VHDX
+- HCS Linux direct-boot configuration and serial-console device wiring
+- Restricted gzip-tar to `newc` initramfs builder
 - Kernel SHA-256 artifact verification
 - Distribution catalog and local image path validation
 - Versioned integration API types
 - CLI backend diagnostics
 
-Rux does not yet provision a Linux image or verify a Linux guest boot. Guest
-command execution, persistent VM ownership, networking, filesystem integration,
-distribution installation, and Docker Engine workloads are not implemented.
+These are foundations only: the initramfs tests use synthetic fixtures, not an
+Ubuntu root filesystem. Rux has no verified Linux kernel or Ubuntu rootfs
+artifact, serial-console client, guest health check, or guest command/shell
+channel, and has not booted a Linux VM. Ubuntu, APT, Docker, and Linux guest
+compatibility are not established. Persistent VM ownership, networking,
+filesystem integration, distribution installation, and Docker Engine workloads
+are not implemented.
 The released `v0.2.0` binary is the earlier diagnostics/foundation release; the
 HCS lifecycle work is on an unreleased feature branch.
 
@@ -41,9 +47,11 @@ third-party VM launcher.
 - WHP support, hardware virtualization enabled in firmware
 - Administrator privileges may be required to enable or verify virtualization
 
-The current host is Windows 10 Home build 19045. HCS/WHP API availability is
-verified, but feature state, VM creation, and Linux boot on this Windows edition
-remain unverified.
+The current host is Windows 10 Home build 19045. This session's host check
+reported firmware virtualization and VM monitor extensions unavailable, and
+HCS VM inspection was denied without administrator or Hyper-V Administrators
+access. HCS feature state, VM creation, and Linux boot therefore remain
+unverified; the installed WSL2 Ubuntu is not evidence of a Rux guest boot.
 
 ## Commands
 
