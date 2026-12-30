@@ -42,6 +42,14 @@
 
 ### Added
 
+- Verified persistent `--keep-alive` guest lifecycle on elevated Windows HCS:
+  `rux guest list`, sequential `rux guest exec` reusing the same `boot_id`
+  (`da93114c-1bbb-496d-96c5-40d5e51b4a37`) and `machine_id`, guest `free -h`
+  (`386Mi` total, `220Mi` used, `165Mi` available), `df -h` (pseudo-fs only),
+  and `rux guest stop` (`shutdown_mode=guest-graceful`).
+- Verified 10/10 consecutive Ubuntu 27.04 HCS boots (`512 MiB`, `systemd`
+  PID 1, tmpfs/symlink/hard-link checks, child exit code `7`; median ready
+  `8138.5 ms`, median forced shutdown `128 ms`).
 - Verified end-to-end Ubuntu 27.04 (`Tenacious T-Rex`) HCS `LinuxKernelDirect`
   boot to `systemd 263-1ubuntu1` PID 1 (`3.551s`), serial autologin, and framed
   command execution (`uname -a; id; cat /etc/os-release`).
