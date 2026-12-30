@@ -14,6 +14,18 @@ pub struct RuxConfig {
 pub struct RuntimeConfig {
     pub cpus: u32,
     pub memory_mb: u32,
+    #[serde(default = "default_idle_shutdown_seconds")]
+    pub idle_shutdown_seconds: u64,
+    #[serde(default = "default_cache_max_mb")]
+    pub cache_max_mb: u64,
+}
+
+fn default_idle_shutdown_seconds() -> u64 {
+    300
+}
+
+fn default_cache_max_mb() -> u64 {
+    1024
 }
 
 impl Default for RuntimeConfig {
@@ -21,6 +33,8 @@ impl Default for RuntimeConfig {
         Self {
             cpus: 1,
             memory_mb: 512,
+            idle_shutdown_seconds: default_idle_shutdown_seconds(),
+            cache_max_mb: default_cache_max_mb(),
         }
     }
 }
@@ -48,6 +62,16 @@ impl RuxConfig {
         if !(512..=2048).contains(&self.runtime.memory_mb) {
             return Err(ConfigError::Invalid(
                 "runtime.memory_mb must be between 512 and 2048".to_string(),
+            ));
+        }
+        if !(10..=86_400).contains(&self.runtime.idle_shutdown_seconds) {
+            return Err(ConfigError::Invalid(
+                "runtime.idle_shutdown_seconds must be between 10 and 86400".to_string(),
+            ));
+        }
+        if !(64..=16_384).contains(&self.runtime.cache_max_mb) {
+            return Err(ConfigError::Invalid(
+                "runtime.cache_max_mb must be between 64 and 16384".to_string(),
             ));
         }
         if !matches!(

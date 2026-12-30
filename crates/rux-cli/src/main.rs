@@ -52,6 +52,23 @@ enum Commands {
         #[command(subcommand)]
         command: ApiCommands,
     },
+    /// Manage the boot artifact cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
+    /// Manage optional Windows Explorer context menu integration.
+    Explorer {
+        #[command(subcommand)]
+        command: ExplorerCommands,
+    },
+    /// Translate a Windows path to its guest mount path (/mnt/<drive>/...).
+    Path {
+        /// Windows drive-letter path (for example C:\Projects\demo).
+        path: String,
+    },
+    /// List available guest environments.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -127,6 +144,26 @@ enum ApiCommands {
     Info,
 }
 
+#[derive(Debug, Subcommand)]
+enum CacheCommands {
+    /// Show boot artifact cache location, entry count, size, and hit/miss stats.
+    Status,
+    /// Print boot artifact cache hit/miss and time-saved counters as JSON.
+    Stats,
+    /// Delete cached initramfs artifacts and reset cache counters.
+    Clear,
+}
+
+#[derive(Debug, Subcommand)]
+enum ExplorerCommands {
+    /// Register per-user 'Open in Rux' context menu entries in HKCU.
+    Install,
+    /// Remove only Rux's own 'Open in Rux' context menu entries from HKCU.
+    Uninstall,
+    /// Show whether 'Open in Rux' context menu entries are registered.
+    Status,
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
@@ -147,6 +184,10 @@ fn main() -> anyhow::Result<()> {
         Commands::Guest { command } => guest(command)?,
         Commands::Kernel { command } => kernel(command)?,
         Commands::Api { command } => api(command)?,
+        Commands::Cache { command } => cache(command)?,
+        Commands::Explorer { command } => explorer(command)?,
+        Commands::Path { path } => translate_path(&path)?,
+        Commands::List => list_environments()?,
     }
     Ok(())
 }
@@ -473,7 +514,38 @@ fn kernel(command: KernelCommands) -> anyhow::Result<()> {
             sha256,
             output,
         } => {
+            let cache = rux_kernel::BootArtifactCache::open_default()?;
+            if let Some(hit) = cache.lookup(&sha256, rux_kernel::INITRAMFS_BUILDER_VERSION)? {
+                if output.exists() {
+                    anyhow::bail!(
+                        "output path {} already exists; refusing to overwrite",
+                        output.display()
+                    );
+                }
+                std::fs::copy(&hit.path, &output)?;
+                println!(
+                    "cache_hit=true estimated_build_ms_saved={}",
+                    hit.build_duration_ms
+                );
+                println!(
+                    "Restored cached initramfs to {} (source SHA-256: {})",
+                    output.display(),
+                    hit.rootfs_sha256
+                );
+                return Ok(());
+            }
+            let started = std::time::Instant::now();
             let info = rux_kernel::build_ubuntu_initramfs(&rootfs, &sha256, &output)?;
+            let build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Err(error) = cache.store(
+                &info.sha256,
+                rux_kernel::INITRAMFS_BUILDER_VERSION,
+                &output,
+                build_ms,
+            ) {
+                eprintln!("warning: could not store initramfs in cache: {error}");
+            }
+            println!("cache_hit=false build_duration_ms={build_ms}");
             println!(
                 "Ubuntu {} initramfs built at {} (source SHA-256: {})",
                 info.version,
@@ -497,5 +569,71 @@ fn api(command: ApiCommands) -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn cache(command: CacheCommands) -> anyhow::Result<()> {
+    let cache = rux_kernel::BootArtifactCache::open_default()?;
+    match command {
+        CacheCommands::Status => {
+            let status = cache.status()?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        CacheCommands::Stats => {
+            let status = cache.status()?;
+            println!("{}", serde_json::to_string_pretty(&status.stats)?);
+        }
+        CacheCommands::Clear => {
+            let removed = cache.clear()?;
+            println!("removed_entries={removed}");
+            println!("cache_dir={}", cache.root().display());
+        }
+    }
+    Ok(())
+}
+
+fn explorer(command: ExplorerCommands) -> anyhow::Result<()> {
+    match command {
+        ExplorerCommands::Install => {
+            let exe = std::env::current_exe()?;
+            rux_platform_windows::install_explorer_menu(&exe)?;
+            println!("installed=true");
+            println!("executable={}", exe.display());
+            println!("scope=HKCU (no administrator privileges required)");
+        }
+        ExplorerCommands::Uninstall => {
+            rux_platform_windows::uninstall_explorer_menu()?;
+            println!("installed=false");
+        }
+        ExplorerCommands::Status => {
+            let status = rux_platform_windows::explorer_menu_status()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "folder_entry_registered": status.folder_entry_registered,
+                    "background_entry_registered": status.background_entry_registered,
+                    "command": status.command,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn translate_path(input: &str) -> anyhow::Result<()> {
+    let mapped = rux_core::MappedPath::from_windows(input)?;
+    println!("{}", mapped.linux);
+    Ok(())
+}
+
+fn list_environments() -> anyhow::Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "active_guests": [],
+            "note": "Rux currently uses one-shot HCS guest sessions (no detached background daemon).",
+            "catalog": rux_distro::catalog(),
+        }))?
+    );
     Ok(())
 }

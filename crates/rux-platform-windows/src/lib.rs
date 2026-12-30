@@ -6,7 +6,12 @@ use rux_hypervisor::{
 };
 use std::time::Duration;
 mod console;
+mod explorer;
 pub use console::{GuestCommandOutput, HcsSerialConsole, HcsSerialListener};
+pub use explorer::{
+    explorer_menu_status, install_explorer_menu, uninstall_explorer_menu, ExplorerError,
+    ExplorerStatus,
+};
 #[cfg(any(target_os = "windows", test))]
 mod hcs_vm;
 

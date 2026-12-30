@@ -1,3 +1,8 @@
+mod path_map;
+pub use path_map::{
+    linux_to_windows_path, windows_to_linux_path, MappedPath, PathMapError, WINDOWS_MOUNT_ROOT,
+};
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
