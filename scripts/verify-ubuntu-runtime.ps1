@@ -14,7 +14,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "Run this script from an elevated (Administrator) PowerShell session."
 }
 
-$probeCmd = "echo PID1=`$(cat /proc/1/comm); echo BOOT_ID=`$(cat /proc/sys/kernel/random/boot_id); echo MEM_TOTAL=`$(awk '/^MemTotal:/ {print `$2, `$3}' /proc/meminfo); echo MEM_AVAIL=`$(awk '/^MemAvailable:/ {print `$2, `$3}' /proc/meminfo); echo CGROUP_CONTROLLERS=`$(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || echo unavailable); mkdir -p /tmp/rux-probe && echo hello > /tmp/rux-probe/file && ln -s /tmp/rux-probe/file /tmp/rux-probe/sym && ln /tmp/rux-probe/file /tmp/rux-probe/hard && test `"`$(cat /tmp/rux-probe/sym)`" = hello && test `"`$(cat /tmp/rux-probe/hard)`" = hello && rm -rf /tmp/rux-probe && echo FS_OK=1; sh -c 'sleep 0.1 & p=`$!; wait `$p; exit 7'; echo SUBEXIT=`$?; echo NET_IFACES=`$(ls /sys/class/net 2>/dev/null | tr '\n' ' '); echo OS_ID=`$(. /etc/os-release && echo `"`$ID:`$VERSION_ID`")"
+$probeCmd = 'echo PID1=$(cat /proc/1/comm); echo BOOT_ID=$(cat /proc/sys/kernel/random/boot_id); grep -E ^MemTotal: /proc/meminfo; grep -E ^MemAvailable: /proc/meminfo; echo CGROUP_CONTROLLERS=$(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || echo unavailable); mkdir -p /tmp/rux-probe && echo hello > /tmp/rux-probe/file && ln -s /tmp/rux-probe/file /tmp/rux-probe/sym && ln /tmp/rux-probe/file /tmp/rux-probe/hard && grep -qx hello /tmp/rux-probe/sym && grep -qx hello /tmp/rux-probe/hard && rm -rf /tmp/rux-probe && echo FS_OK=1; (sleep 0.1 & wait; exit 7); echo SUBEXIT=$?; echo NET_IFACES=$(ls /sys/class/net 2>/dev/null | tr \n ,); grep ^VERSION_ID= /etc/os-release'
 
 $results = @()
 for ($i = 1; $i -le $Runs; $i++) {
@@ -22,8 +22,11 @@ for ($i = 1; $i -le $Runs; $i++) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $outFile = [System.IO.Path]::GetTempFileName()
     $errFile = [System.IO.Path]::GetTempFileName()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     & $RuxExe guest run --name $name --kernel $Kernel --initrd $Initrd --memory-mb $MemoryMb --command $probeCmd 1>$outFile 2>$errFile
     $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
     $sw.Stop()
     $stdout = [string](Get-Content $outFile -Raw -ErrorAction SilentlyContinue)
     $stderr = [string](Get-Content $errFile -Raw -ErrorAction SilentlyContinue)
