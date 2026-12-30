@@ -10,6 +10,42 @@ pub struct RuxConfig {
     pub logging: LoggingConfig,
 }
 
+/// Named resource allocation profiles tuned for constrained Windows hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceProfile {
+    Minimal,
+    Balanced,
+    Performance,
+    Custom,
+}
+
+impl ResourceProfile {
+    pub fn apply(self, base: &RuntimeConfig) -> RuntimeConfig {
+        match self {
+            Self::Minimal => RuntimeConfig {
+                cpus: 1,
+                memory_mb: 256,
+                idle_shutdown_seconds: 120,
+                cache_max_mb: 512,
+            },
+            Self::Balanced => RuntimeConfig {
+                cpus: 1,
+                memory_mb: 512,
+                idle_shutdown_seconds: 300,
+                cache_max_mb: 1024,
+            },
+            Self::Performance => RuntimeConfig {
+                cpus: 2,
+                memory_mb: 1024,
+                idle_shutdown_seconds: 600,
+                cache_max_mb: 2048,
+            },
+            Self::Custom => base.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     pub cpus: u32,
@@ -152,5 +188,25 @@ mod tests {
 
         config.runtime.memory_mb = 255;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn resource_profiles_produce_valid_bounded_configs() {
+        let base = RuntimeConfig::default();
+        for profile in [
+            ResourceProfile::Minimal,
+            ResourceProfile::Balanced,
+            ResourceProfile::Performance,
+            ResourceProfile::Custom,
+        ] {
+            let cfg = RuxConfig {
+                runtime: profile.apply(&base),
+                logging: LoggingConfig::default(),
+            };
+            assert!(cfg.validate().is_ok());
+        }
+        assert_eq!(ResourceProfile::Minimal.apply(&base).memory_mb, 256);
+        assert_eq!(ResourceProfile::Balanced.apply(&base).memory_mb, 512);
+        assert_eq!(ResourceProfile::Performance.apply(&base).memory_mb, 1024);
     }
 }

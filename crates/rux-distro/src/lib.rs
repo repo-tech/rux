@@ -5,7 +5,9 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DistroKind {
     Alpine,
+    Arch,
     Debian,
+    Fedora,
     Ubuntu,
 }
 
@@ -13,9 +15,37 @@ impl DistroKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Alpine => "alpine",
+            Self::Arch => "arch",
             Self::Debian => "debian",
+            Self::Fedora => "fedora",
             Self::Ubuntu => "ubuntu",
         }
+    }
+}
+
+/// Detected Linux init system inside a root filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InitSystemKind {
+    Systemd,
+    OpenRc,
+    SysVinit,
+    Minimal,
+    Unknown,
+}
+
+/// Infers the init system from normalized relative paths inside a rootfs.
+pub fn detect_init_system(paths: &[&str]) -> InitSystemKind {
+    let has = |needle: &str| paths.contains(&needle);
+    if has("usr/lib/systemd/systemd") || has("lib/systemd/systemd") {
+        InitSystemKind::Systemd
+    } else if has("sbin/openrc-init") || has("usr/sbin/openrc-init") || has("sbin/openrc") {
+        InitSystemKind::OpenRc
+    } else if has("etc/inittab") && (has("sbin/init") || has("usr/sbin/init")) {
+        InitSystemKind::SysVinit
+    } else if has("init") {
+        InitSystemKind::Minimal
+    } else {
+        InitSystemKind::Unknown
     }
 }
 
@@ -52,13 +82,23 @@ pub fn catalog() -> Vec<DistroCatalogEntry> {
             official_source: "https://alpinelinux.org/downloads/".to_string(),
         },
         DistroCatalogEntry {
+            kind: DistroKind::Arch,
+            status: "planned".to_string(),
+            official_source: "https://archlinux.org/download/".to_string(),
+        },
+        DistroCatalogEntry {
             kind: DistroKind::Debian,
             status: "manual-image-import".to_string(),
             official_source: "https://www.debian.org/CD/cloud/".to_string(),
         },
         DistroCatalogEntry {
+            kind: DistroKind::Fedora,
+            status: "planned".to_string(),
+            official_source: "https://fedoraproject.org/cloud/download/".to_string(),
+        },
+        DistroCatalogEntry {
             kind: DistroKind::Ubuntu,
-            status: "manual-image-import".to_string(),
+            status: "verified-direct-boot-27.04".to_string(),
             official_source: "https://cloud-images.ubuntu.com/".to_string(),
         },
     ]
@@ -101,7 +141,25 @@ mod tests {
             .into_iter()
             .map(|entry| entry.kind.name())
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["alpine", "debian", "ubuntu"]);
+        assert_eq!(names, vec!["alpine", "arch", "debian", "fedora", "ubuntu"]);
+    }
+
+    #[test]
+    fn detects_init_systems_without_assuming_systemd() {
+        assert_eq!(
+            detect_init_system(&["usr/lib/systemd/systemd", "usr/bin/bash"]),
+            InitSystemKind::Systemd
+        );
+        assert_eq!(
+            detect_init_system(&["sbin/openrc-init", "bin/busybox"]),
+            InitSystemKind::OpenRc
+        );
+        assert_eq!(
+            detect_init_system(&["etc/inittab", "sbin/init"]),
+            InitSystemKind::SysVinit
+        );
+        assert_eq!(detect_init_system(&["init"]), InitSystemKind::Minimal);
+        assert_eq!(detect_init_system(&["README"]), InitSystemKind::Unknown);
     }
 
     #[test]

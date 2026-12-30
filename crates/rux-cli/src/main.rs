@@ -69,6 +69,11 @@ enum Commands {
     },
     /// List available guest environments.
     List,
+    /// Inspect resource allocation limits and profiles.
+    Resource {
+        #[command(subcommand)]
+        command: ResourceCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -207,6 +212,14 @@ enum ExplorerCommands {
     Status,
 }
 
+#[derive(Debug, Subcommand)]
+enum ResourceCommands {
+    /// Show active runtime resource limits as JSON.
+    Status,
+    /// List available resource allocation profiles as JSON.
+    Profiles,
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
@@ -231,6 +244,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Explorer { command } => explorer(command)?,
         Commands::Path { path } => translate_path(&path)?,
         Commands::List => list_environments()?,
+        Commands::Resource { command } => resource(command)?,
     }
     Ok(())
 }
@@ -739,6 +753,31 @@ fn explorer(command: ExplorerCommands) -> anyhow::Result<()> {
 fn translate_path(input: &str) -> anyhow::Result<()> {
     let mapped = rux_core::MappedPath::from_windows(input)?;
     println!("{}", mapped.linux);
+    Ok(())
+}
+
+fn resource(command: ResourceCommands) -> anyhow::Result<()> {
+    let (cfg, path) = rux_config::RuxConfig::load()?;
+    match command {
+        ResourceCommands::Status => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "config_path": path,
+                    "runtime": cfg.runtime,
+                }))?
+            );
+        }
+        ResourceCommands::Profiles => {
+            let profiles = serde_json::json!({
+                "minimal": rux_config::ResourceProfile::Minimal.apply(&cfg.runtime),
+                "balanced": rux_config::ResourceProfile::Balanced.apply(&cfg.runtime),
+                "performance": rux_config::ResourceProfile::Performance.apply(&cfg.runtime),
+                "custom": rux_config::ResourceProfile::Custom.apply(&cfg.runtime),
+            });
+            println!("{}", serde_json::to_string_pretty(&profiles)?);
+        }
+    }
     Ok(())
 }
 
