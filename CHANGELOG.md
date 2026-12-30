@@ -42,6 +42,17 @@
 
 ### Added
 
+- Verified end-to-end Ubuntu 27.04 (`Tenacious T-Rex`) HCS `LinuxKernelDirect`
+  boot to `systemd 263-1ubuntu1` PID 1 (`3.551s`), serial autologin, and framed
+  command execution (`uname -a; id; cat /etc/os-release`).
+- Fixed CPIO `newc` hard-link data placement (`group.first()`) for Linux
+  `init/initramfs.c` so Ubuntu 27.04 `uutils` coreutils hard links unpack with
+  real file data.
+- Added `rux-serial-console.service` under `multi-user.target.wants/` without a
+  udev `BindsTo=dev-ttyS0.device` dependency.
+- Initramfs directory validation and explicit `/dev/pts` creation diagnostics
+  before mounting devpts; guest serial failures retain the complete log in a
+  temp file and show the final 8 KiB in the error.
 - Configurable HCS create/start/stop timeouts; `rux guest run` now defaults to
   1 CPU, 512 MiB, a 120 second startup deadline, and a 15 second shutdown
   deadline (guest memory range 512 MiB–2 GiB).
@@ -56,7 +67,7 @@
 - HCS serial console readiness detection, framed guest command execution, and
   interactive serial shell support.
 - `rux guest run` for supplied kernel/initramfs artifacts.
-- Ubuntu LTS rootfs archive checksum and userspace validation, hard-link
+- Ubuntu rootfs archive checksum and userspace validation, hard-link
   preservation, and systemd/serial-getty initramfs generation.
 - `rux kernel build-ubuntu-initrd` for building that initramfs from an
   independently verified Ubuntu base archive.

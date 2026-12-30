@@ -26,6 +26,38 @@ The rootfs archive checksum is an integrity check. The caller must authenticate
 the upstream archive and package repositories independently. This process has
 not obtained or booted a compatible kernel artifact in this repository.
 
+The init script creates `/dev/pts` after mounting devtmpfs because mounting
+devtmpfs over `/dev` hides the initramfs's original `/dev` entries. It checks
+that `/dev/pts` is a directory before mounting devpts, logs `/proc/mounts` and
+`/dev` diagnostics if `mkdir -p` leaves a directory missing, and writes explicit
+failure diagnostics to the serial console. Each `guest run` also writes every
+serial byte read to a unique temp log and includes the final 8 KiB in serial
+errors.
+
+Two root causes were fixed to achieve the first verified Ubuntu 27.04 boot:
+
+1. **CPIO hard-link data placement**: `write_archive_entries` now writes
+   hard-link group file data on the **first** entry (`group.first()`) rather
+   than the last, matching Linux `init/initramfs.c` (which skips data on
+   subsequent links to the same inode). Previously, Ubuntu 27.04's 221
+   hard-linked `uutils` coreutils entries unpacked as 0-byte files.
+2. **Serial console without udev**: `rux-serial-console.service` is installed
+   under `multi-user.target.wants/` without `BindsTo=dev-ttyS0.device`, using
+   `ConditionPathExists=/dev/ttyS0` and `agetty --autologin root`.
+
+### Verified Ubuntu 27.04 HCS boot (2026-12-30)
+
+Command executed in an elevated PowerShell session on `feature/rux-hcs-guest-vm`:
+
+- Kernel: `Linux 7.3.0-9-generic #9-Ubuntu SMP PREEMPT_DYNAMIC x86_64 GNU/Linux`
+- Init: `systemd 263-1ubuntu1` PID 1 — `Startup finished in 2.406s (kernel) + 1.145s (userspace) = 3.551s.`
+- Serial login: `rux-serial-console.service` auto-logged in as `uid=0(root)`
+- Framed command: `uname -a; id; cat /etc/os-release` succeeded with
+  `VERSION_ID="27.04"`, `VERSION_CODENAME=tenacious`, and clean shutdown
+  (`guest_shutdown_after_ms=122`).
+- Note: `guest_ready_after_ms=0` was logged in that run and warrants a timing
+  check before relying on startup latency metrics from that single print.
+
 Ubuntu's `netboot/amd64/linux` and `initrd` files are intended to boot the
 Ubuntu installer. Canonical's netboot instructions use those files to start
 the installer and download the live-server ISO. They do not contain the

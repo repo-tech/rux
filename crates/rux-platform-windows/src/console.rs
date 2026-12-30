@@ -23,7 +23,11 @@ pub struct HcsSerialListener {
 pub struct HcsSerialConsole {
     #[cfg(windows)]
     pipe: std::fs::File,
+    #[cfg(windows)]
+    capture: Option<std::fs::File>,
     pending: Vec<u8>,
+    serial_tail: Vec<u8>,
+    serial_bytes_read: usize,
 }
 
 impl HcsSerialListener {
@@ -98,7 +102,10 @@ impl HcsSerialListener {
             match receiver.recv_timeout(timeout) {
                 Ok((pipe, Ok(()))) => Ok(HcsSerialConsole {
                     pipe,
+                    capture: None,
                     pending: Vec::new(),
+                    serial_tail: Vec::new(),
+                    serial_bytes_read: 0,
                 }),
                 Ok((_pipe, Err(error))) => Err(error),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -111,7 +118,10 @@ impl HcsSerialListener {
                         return match receiver.recv() {
                             Ok((pipe, Ok(()))) => Ok(HcsSerialConsole {
                                 pipe,
+                                capture: None,
                                 pending: Vec::new(),
+                                serial_tail: Vec::new(),
+                                serial_bytes_read: 0,
                             }),
                             Ok((_, Err(error))) if error.raw_os_error() == Some(995) => {
                                 Err(io::Error::new(
@@ -131,7 +141,10 @@ impl HcsSerialListener {
                     match receiver.try_recv() {
                         Ok((pipe, Ok(()))) => Ok(HcsSerialConsole {
                             pipe,
+                            capture: None,
                             pending: Vec::new(),
+                            serial_tail: Vec::new(),
+                            serial_bytes_read: 0,
                         }),
                         Ok((_, Err(error))) => Err(error),
                         Err(mpsc::TryRecvError::Disconnected) => {
@@ -174,6 +187,23 @@ impl HcsSerialListener {
 }
 
 impl HcsSerialConsole {
+    /// Writes every serial byte read from HCS to `path` for post-failure diagnosis.
+    pub fn capture_to(&mut self, path: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.capture = Some(std::fs::File::create(path)?);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HCS serial consoles require Windows",
+            ))
+        }
+    }
+
     pub fn wait_ready(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
         self.read_until(GUEST_READY_MARKER, timeout)
             .map_err(|error| self.with_console_context(error))
@@ -234,13 +264,17 @@ impl HcsSerialConsole {
     }
 
     fn with_console_context(&self, error: io::Error) -> io::Error {
-        if self.pending.is_empty() {
+        if self.serial_tail.is_empty() {
             return error;
         }
-        let visible = self.pending.len().min(MAX_ERROR_CONTEXT_BYTES);
-        let output = String::from_utf8_lossy(&self.pending[..visible]);
-        let truncated = if visible < self.pending.len() {
-            format!(" (first {visible} of {} bytes)", self.pending.len())
+        let context = error_context_bytes(&self.serial_tail);
+        let output = String::from_utf8_lossy(context);
+        let truncated = if self.serial_bytes_read > self.serial_tail.len() {
+            format!(
+                " (last {} of {} bytes)",
+                self.serial_tail.len(),
+                self.serial_bytes_read
+            )
         } else {
             String::new()
         };
@@ -425,6 +459,17 @@ impl HcsSerialConsole {
             return Ok(Some(Vec::new()));
         }
         bytes.truncate(read);
+        self.serial_bytes_read += bytes.len();
+        self.serial_tail.extend_from_slice(&bytes);
+        if self.serial_tail.len() > MAX_ERROR_CONTEXT_BYTES {
+            let excess = self.serial_tail.len() - MAX_ERROR_CONTEXT_BYTES;
+            self.serial_tail.drain(..excess);
+        }
+        if let Some(capture) = &mut self.capture {
+            use std::io::Write;
+            capture.write_all(&bytes)?;
+            capture.flush()?;
+        }
         Ok(Some(bytes))
     }
 }
@@ -453,6 +498,10 @@ fn validate_pipe_path(path: &Path) -> io::Result<()> {
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn error_context_bytes(pending: &[u8]) -> &[u8] {
+    &pending[pending.len().saturating_sub(MAX_ERROR_CONTEXT_BYTES)..]
 }
 
 #[cfg(windows)]
@@ -488,6 +537,15 @@ mod tests {
         assert_eq!(find_bytes(b"boot prefix READY suffix", b"READY"), Some(12));
         assert_eq!(find_bytes(b"partial REA", b"READY"), None);
         assert_eq!(find_bytes(b"", b""), Some(0));
+    }
+
+    #[test]
+    fn error_context_keeps_the_final_8192_bytes() {
+        let mut pending = vec![b'x'; 27_184];
+        pending[27_184 - MAX_ERROR_CONTEXT_BYTES..].fill(b'z');
+        let context = error_context_bytes(&pending);
+        assert_eq!(context.len(), MAX_ERROR_CONTEXT_BYTES);
+        assert!(context.iter().all(|byte| *byte == b'z'));
     }
 
     #[test]

@@ -107,7 +107,7 @@ enum KernelCommands {
         #[arg(long)]
         path: std::path::PathBuf,
     },
-    /// Build a systemd-based initramfs from a verified Ubuntu LTS rootfs archive.
+    /// Build a systemd-based initramfs from a verified Ubuntu rootfs archive.
     BuildUbuntuInitrd {
         /// Ubuntu root filesystem tar.gz archive.
         #[arg(long)]
@@ -239,6 +239,9 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
         Ok(_) => {
             let result = (|| {
                 let mut console = listener.accept(remaining_until(startup_deadline)?)?;
+                let serial_log = serial_log_path(&name);
+                console.capture_to(&serial_log)?;
+                eprintln!("serial_log={}", serial_log.display());
                 let boot_log = console.wait_ready(remaining_until(startup_deadline)?)?;
                 eprintln!(
                     "guest_ready_after_ms={}",
@@ -303,6 +306,27 @@ fn remaining_until(deadline: std::time::Instant) -> anyhow::Result<Duration> {
         anyhow::bail!("guest did not become ready before --timeout-seconds expired");
     }
     Ok(remaining)
+}
+
+fn serial_log_path(name: &str) -> std::path::PathBuf {
+    let safe_name: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "rux-guest-{safe_name}-{}-{timestamp}.serial.log",
+        std::process::id()
+    ))
 }
 
 fn doctor() -> anyhow::Result<()> {

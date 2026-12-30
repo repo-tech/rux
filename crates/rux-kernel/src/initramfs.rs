@@ -19,13 +19,49 @@ const INIT_SCRIPT: &[u8] = br#"#!/bin/sh
 set -eux
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec >/dev/console 2>&1
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-grep -qs ' /dev devtmpfs ' /proc/mounts || mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /run /sys/fs/cgroup
-mount -t devpts devpts /dev/pts
-mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
-mount -t cgroup2 cgroup2 /sys/fs/cgroup
+fail() {
+    printf 'RUX: initramfs setup failed: %s\n' "$*" >/dev/console
+    exit 1
+}
+ensure_dir() {
+    path=$1
+    if ! mkdir -p "$path"; then
+        printf 'RUX: mkdir failed for %s\n' "$path" >/dev/console
+        return 1
+    fi
+    if [ ! -d "$path" ]; then
+        printf 'RUX: expected directory is missing after mkdir: %s\n' "$path" >/dev/console
+        printf 'RUX: /proc/mounts:\n' >/dev/console
+        cat /proc/mounts >/dev/console 2>&1 || true
+        printf 'RUX: /dev listing:\n' >/dev/console
+        ls -la /dev >/dev/console 2>&1 || true
+        printf 'RUX: trying mkdir -v %s\n' "$path" >/dev/console
+        mkdir -v "$path" >/dev/console 2>&1 || true
+    fi
+    if [ ! -d "$path" ]; then
+        return 1
+    fi
+    printf 'RUX: directory ready: %s\n' "$path" >/dev/console
+}
+ensure_dir /proc || fail 'cannot create /proc'
+ensure_dir /sys || fail 'cannot create /sys'
+ensure_dir /dev || fail 'cannot create /dev'
+ensure_dir /run || fail 'cannot create /run'
+mount -t proc proc /proc || fail 'cannot mount proc on /proc'
+mount -t sysfs sysfs /sys || fail 'cannot mount sysfs on /sys'
+if ! grep -qs ' /dev devtmpfs ' /proc/mounts; then
+    mount -t devtmpfs devtmpfs /dev || fail 'cannot mount devtmpfs on /dev'
+fi
+ensure_dir /dev/pts || fail 'cannot create /dev/pts after devtmpfs mount'
+ensure_dir /sys/fs/cgroup || fail 'cannot create /sys/fs/cgroup'
+if [ ! -d /dev/pts ]; then
+    fail '/dev/pts is not a directory immediately before devpts mount'
+fi
+mount -t devpts devpts /dev/pts || fail 'cannot mount devpts on validated /dev/pts'
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || fail 'cannot mount tmpfs on /run'
+if ! mount -t cgroup2 cgroup2 /sys/fs/cgroup; then
+    printf 'RUX: cgroup2 mount unavailable; continuing to systemd\n' >/dev/console
+fi
 exec /usr/lib/systemd/systemd
 "#;
 
@@ -45,6 +81,28 @@ WantedBy=multi-user.target
 const SERIAL_GETTY_OVERRIDE: &[u8] = br#"[Service]
 ExecStart=
 ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200,38400,9600 %I vt100
+"#;
+
+const SERIAL_CONSOLE_SERVICE: &[u8] = br#"[Unit]
+Description=Rux Serial Console on ttyS0
+After=rux-guest-ready.service
+ConditionPathExists=/dev/ttyS0
+IgnoreOnIsolate=yes
+
+[Service]
+ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200,38400,9600 ttyS0 vt100
+Type=idle
+Restart=always
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/ttyS0
+TTYReset=yes
+TTYVHangup=yes
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+
+[Install]
+WantedBy=multi-user.target
 "#;
 
 const SHELL_READY_PROFILE: &[u8] = br#"case $- in
@@ -83,7 +141,7 @@ struct ArchiveEntry {
     hard_link: Option<String>,
 }
 
-/// Builds an Ubuntu LTS initramfs after checking its expected archive checksum.
+/// Builds an Ubuntu initramfs after checking its expected archive checksum.
 ///
 /// The archive is treated as untrusted input: absolute paths, parent traversal,
 /// duplicate paths, unsupported entry types, and oversized files are rejected.
@@ -299,6 +357,8 @@ fn build_archive_contents(rootfs: File, output: File) -> Result<String, Initramf
         "etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service",
         "etc/systemd/system/multi-user.target.wants/rux-guest-ready.service",
         "etc/systemd/system/rux-guest-ready.service",
+        "etc/systemd/system/rux-serial-console.service",
+        "etc/systemd/system/multi-user.target.wants/rux-serial-console.service",
         "etc/systemd/system/serial-getty@ttyS0.service.d/override.conf",
         "etc/profile.d/rux-guest-ready.sh",
         "TRAILER!!!",
@@ -320,6 +380,7 @@ fn build_archive_contents(rootfs: File, output: File) -> Result<String, Initramf
             "proc",
             "sys",
             "dev/pts",
+            "run",
             "sys/fs",
             "sys/fs/cgroup",
             "etc",
@@ -331,6 +392,17 @@ fn build_archive_contents(rootfs: File, output: File) -> Result<String, Initramf
             "etc/profile.d",
         ],
     )?;
+
+    for (path, target) in [
+        ("bin", "usr/bin"),
+        ("sbin", "usr/sbin"),
+        ("lib", "usr/lib"),
+        ("lib64", "usr/lib64"),
+        ("usr/bin/sh", "dash"),
+        ("usr/sbin/init", "../lib/systemd/systemd"),
+    ] {
+        write_generated_symlink(&mut cpio, &mut paths, path, target, &mut inode)?;
+    }
 
     for (name, major, minor) in [("dev/console", 5, 1), ("dev/null", 1, 3)] {
         write_generated_entry(
@@ -439,6 +511,40 @@ fn build_archive_contents(rootfs: File, output: File) -> Result<String, Initramf
     })?;
     write_generated_entry(
         &mut cpio,
+        "etc/systemd/system/rux-serial-console.service",
+        SERIAL_CONSOLE_SERVICE,
+        CpioMetadata {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            rdev_major: 0,
+            rdev_minor: 0,
+        },
+        inode,
+    )?;
+    inode = inode.checked_add(1).ok_or_else(|| {
+        InitramfsError::Archive("too many entries for newc inode numbering".to_owned())
+    })?;
+    write_generated_entry(
+        &mut cpio,
+        "etc/systemd/system/multi-user.target.wants/rux-serial-console.service",
+        b"/etc/systemd/system/rux-serial-console.service",
+        CpioMetadata {
+            mode: 0o120777,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            rdev_major: 0,
+            rdev_minor: 0,
+        },
+        inode,
+    )?;
+    inode = inode.checked_add(1).ok_or_else(|| {
+        InitramfsError::Archive("too many entries for newc inode numbering".to_owned())
+    })?;
+    write_generated_entry(
+        &mut cpio,
         "etc/profile.d/rux-guest-ready.sh",
         SHELL_READY_PROFILE,
         CpioMetadata {
@@ -517,15 +623,23 @@ fn validate_ubuntu_rootfs(
         .copied()
         .map(|value| value.trim_matches('"'))
         .ok_or_else(|| InitramfsError::Archive("Ubuntu os-release has no VERSION_ID".to_owned()))?;
-    let mut parts = version.split('.');
-    let year = parts.next().and_then(|part| part.parse::<u32>().ok());
-    let month = parts.next();
-    if !matches!(year, Some(year) if year >= 20 && year % 2 == 0) || month != Some("04") {
+    if !supported_ubuntu_release(version) {
         return Err(InitramfsError::Archive(format!(
-            "Ubuntu root filesystem version {version} is not a supported LTS release"
+            "Ubuntu root filesystem version {version} is not a supported year.month release"
         )));
     }
     Ok(version.to_owned())
+}
+
+fn supported_ubuntu_release(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let Some(year) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(month) = parts.next() else {
+        return false;
+    };
+    year >= 20 && matches!(month, "04" | "10") && parts.next().is_none()
 }
 
 fn write_archive_entries(
@@ -558,7 +672,9 @@ fn write_archive_entries(
         let link_count = u32::try_from(group.len()).map_err(|_| {
             InitramfsError::Archive("hard-link group exceeds the newc link count limit".to_owned())
         })?;
-        let data_index = *group.last().expect("hard-link groups are nonempty");
+        // Linux init/initramfs.c creates the inode and writes file data on the first
+        // entry in a hard-link group, then skips data for subsequent links.
+        let data_index = *group.first().expect("hard-link groups are nonempty");
         let inode = *next_inode;
         *next_inode = next_inode.checked_add(1).ok_or_else(|| {
             InitramfsError::Archive("too many entries for newc inode numbering".to_owned())
@@ -669,6 +785,37 @@ fn write_generated_directories(
             InitramfsError::Archive("too many entries for newc inode numbering".to_owned())
         })?;
     }
+    Ok(())
+}
+
+fn write_generated_symlink(
+    writer: &mut impl Write,
+    paths: &mut HashSet<String>,
+    path: &str,
+    target: &str,
+    inode: &mut u32,
+) -> Result<(), InitramfsError> {
+    if paths.contains(path) {
+        return Ok(());
+    }
+    write_generated_entry(
+        writer,
+        path,
+        target.as_bytes(),
+        CpioMetadata {
+            mode: 0o120777,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            rdev_major: 0,
+            rdev_minor: 0,
+        },
+        *inode,
+    )?;
+    paths.insert(path.to_owned());
+    *inode = inode.checked_add(1).ok_or_else(|| {
+        InitramfsError::Archive("too many entries for newc inode numbering".to_owned())
+    })?;
     Ok(())
 }
 
@@ -882,11 +1029,12 @@ mod tests {
     }
 
     fn append_ubuntu_fixture(builder: &mut Builder<GzEncoder<Vec<u8>>>) {
-        append_file(
-            builder,
-            "usr/lib/os-release",
-            b"ID=ubuntu\nVERSION_ID=\"24.04\"\n",
-        );
+        append_ubuntu_fixture_version(builder, "24.04");
+    }
+
+    fn append_ubuntu_fixture_version(builder: &mut Builder<GzEncoder<Vec<u8>>>, version: &str) {
+        let os_release = format!("ID=ubuntu\nVERSION_ID=\"{version}\"\n");
+        append_file(builder, "usr/lib/os-release", os_release.as_bytes());
         append_symlink(builder, "etc/os-release", "../usr/lib/os-release");
         append_file(builder, "usr/lib/systemd/systemd", b"systemd");
         append_file(
@@ -944,34 +1092,72 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ubuntu_2704_without_relaxing_release_format_checks() {
+        assert!(supported_ubuntu_release("27.04"));
+        assert!(supported_ubuntu_release("26.10"));
+        assert!(supported_ubuntu_release("24.04"));
+        assert!(!supported_ubuntu_release("27.05"));
+        assert!(!supported_ubuntu_release("27.04.1"));
+        assert!(!supported_ubuntu_release("tenacious"));
+    }
+
+    #[test]
+    fn init_script_creates_and_checks_mount_directories_in_order() {
+        let script = std::str::from_utf8(INIT_SCRIPT).expect("init script utf-8");
+        let proc_mount = script.find("mount -t proc proc /proc").expect("proc mount");
+        let sys_mount = script
+            .find("mount -t sysfs sysfs /sys")
+            .expect("sysfs mount");
+        let devtmpfs_mount = script
+            .find("mount -t devtmpfs devtmpfs /dev")
+            .expect("devtmpfs mount");
+        let pts_creation = script
+            .find("ensure_dir /dev/pts")
+            .expect("devpts mountpoint creation");
+        let pts_validation = script
+            .find("[ ! -d /dev/pts ]")
+            .expect("devpts mountpoint validation");
+        let devpts_mount = script
+            .find("mount -t devpts devpts /dev/pts")
+            .expect("devpts mount");
+
+        assert!(proc_mount < sys_mount);
+        assert!(sys_mount < devtmpfs_mount);
+        assert!(devtmpfs_mount < pts_creation);
+        assert!(pts_creation < pts_validation);
+        assert!(pts_validation < devpts_mount);
+        for directory in [
+            "/proc",
+            "/sys",
+            "/dev",
+            "/run",
+            "/dev/pts",
+            "/sys/fs/cgroup",
+        ] {
+            assert!(script.contains(&format!("ensure_dir {directory}")));
+        }
+        assert!(script.starts_with("#!/bin/sh\nset -eux\n"));
+        assert!(script.ends_with("exec /usr/lib/systemd/systemd\n"));
+    }
+
+    #[test]
+    fn init_script_reports_directory_and_mount_failures_without_ignoring_them() {
+        let script = std::str::from_utf8(INIT_SCRIPT).expect("init script utf-8");
+        assert!(script.contains("RUX: mkdir failed for %s"));
+        assert!(script.contains("RUX: expected directory is missing after mkdir: %s"));
+        assert!(script.contains("RUX: initramfs setup failed: %s"));
+        assert!(script.contains("fail 'cannot mount devpts on validated /dev/pts'"));
+        assert!(!script.contains("mount -t devpts devpts /dev/pts || true"));
+    }
+
+    #[test]
     fn builds_ubuntu_systemd_initramfs_from_a_verified_archive() {
         let rootfs_path = temp_path("rootfs.tar.gz");
         let initramfs_path = temp_path("initramfs.cpio.gz");
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = Builder::new(encoder);
-        append_file(
-            &mut builder,
-            "usr/lib/os-release",
-            b"ID=ubuntu\nVERSION_ID=\"24.04\"\n",
-        );
+        append_ubuntu_fixture_version(&mut builder, "27.04");
         append_file(&mut builder, "etc/machine-id", b"staged-machine-id");
-        append_symlink(&mut builder, "etc/os-release", "../usr/lib/os-release");
-        append_file(&mut builder, "usr/lib/systemd/systemd", b"systemd");
-        append_file(
-            &mut builder,
-            "usr/lib/systemd/system/serial-getty@.service",
-            b"serial getty unit",
-        );
-        append_file(&mut builder, "usr/bin/bash", b"bash");
-        append_file(&mut builder, "usr/bin/apt-get", b"apt");
-        append_file(&mut builder, "usr/bin/dpkg", b"dpkg");
-        append_file(&mut builder, "usr/bin/gpgv", b"gpgv");
-        append_file(&mut builder, "usr/bin/dash", b"dash");
-        append_file(&mut builder, "usr/bin/grep", b"grep");
-        append_file(&mut builder, "usr/bin/mkdir", b"mkdir");
-        append_file(&mut builder, "usr/bin/mount", b"mount");
-        append_file(&mut builder, "usr/bin/stty", b"stty");
-        append_file(&mut builder, "usr/sbin/agetty", b"agetty");
         builder.finish().expect("finish tar");
         let bytes = builder
             .into_inner()
@@ -983,12 +1169,12 @@ mod tests {
         let checksum = checksum(&rootfs_path).expect("rootfs checksum");
         let info = build_ubuntu_initramfs(&rootfs_path, &checksum, &initramfs_path)
             .expect("build Ubuntu initramfs");
-        assert_eq!(info.version, "24.04");
+        assert_eq!(info.version, "27.04");
         assert_eq!(info.sha256, checksum);
         let entries = cpio_entries(&fs::read(&initramfs_path).expect("read initramfs"));
 
         assert!(entries.iter().any(|(name, data, ..)| {
-            name == "usr/lib/os-release" && data == b"ID=ubuntu\nVERSION_ID=\"24.04\"\n"
+            name == "usr/lib/os-release" && data == b"ID=ubuntu\nVERSION_ID=\"27.04\"\n"
         }));
         assert!(entries
             .iter()
@@ -999,10 +1185,30 @@ mod tests {
                 && data
                     .windows(b"/usr/lib/systemd/systemd".len())
                     .any(|window| window == b"/usr/lib/systemd/systemd")
+                && data
+                    .windows(b"cgroup2 mount unavailable".len())
+                    .any(|window| window == b"cgroup2 mount unavailable")
         }));
+        for (path, target) in [
+            ("bin", b"usr/bin".as_slice()),
+            ("sbin", b"usr/sbin".as_slice()),
+            ("lib", b"usr/lib".as_slice()),
+            ("lib64", b"usr/lib64".as_slice()),
+            ("usr/bin/sh", b"dash".as_slice()),
+            ("usr/sbin/init", b"../lib/systemd/systemd".as_slice()),
+        ] {
+            assert!(entries.iter().any(|(name, data, mode, ..)| {
+                name == path && data == target && mode & 0o170000 == 0o120000
+            }));
+        }
         assert!(entries
             .iter()
             .any(|(name, _, mode, ..)| name == "dev/console" && mode & 0o170000 == 0o020000));
+        for directory in ["dev", "dev/pts", "proc", "sys", "run", "sys/fs/cgroup"] {
+            assert!(entries
+                .iter()
+                .any(|(name, _, mode, ..)| { name == directory && mode & 0o170000 == 0o040000 }));
+        }
         assert!(entries.iter().any(|(name, data, ..)| name
             == "etc/systemd/system/rux-guest-ready.service"
             && data
@@ -1080,6 +1286,17 @@ mod tests {
         assert_eq!(original.4, 2);
         assert_eq!(alias.4, 2);
         assert_eq!(original.1.len() + alias.1.len(), b"same inode data".len());
+        let first_idx = entries
+            .iter()
+            .position(|entry| entry.3 == original.3)
+            .expect("first hardlink entry");
+        let second_idx = entries
+            .iter()
+            .rposition(|entry| entry.3 == original.3)
+            .expect("second hardlink entry");
+        assert!(first_idx < second_idx);
+        assert_eq!(entries[first_idx].1, b"same inode data");
+        assert!(entries[second_idx].1.is_empty());
         fs::remove_file(rootfs_path).expect("remove fixture");
         fs::remove_file(initramfs_path).expect("remove fixture");
     }

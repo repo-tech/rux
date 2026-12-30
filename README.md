@@ -11,7 +11,7 @@ It uses supported Windows virtualization interfaces and does not wrap WSL, Docke
 Podman, VirtualBox, VMware, or `wsl.exe`.
 
 **Current status:** HCS direct-boot configuration, boot-artifact access
-management, serial-console handling, and a caller-supplied Ubuntu LTS initramfs
+management, serial-console handling, and a caller-supplied Ubuntu initramfs
 builder are implemented. Rux does not yet ship or build its own Linux kernel or
 minimal root filesystem, and no Rux-managed Linux boot has been verified.
 
@@ -24,7 +24,7 @@ minimal root filesystem, and no Rux-managed Linux boot has been verified.
 - HCS Linux direct-boot configuration and serial-console device wiring
 - HCS file-access grants for direct-boot kernel and initrd files
 - HCS serial readiness detection, command execution, and interactive serial shell
-- Ubuntu LTS rootfs archive validation and systemd-based initramfs generation
+- Ubuntu rootfs archive validation and systemd-based initramfs generation
 - Kernel and rootfs SHA-256 verification
 - Distribution catalog and local image path validation
 - Versioned integration API types
@@ -82,7 +82,7 @@ cargo run -p rux-cli -- backend list
 cargo run -p rux-cli -- backend info
 ```
 
-After preparing an Ubuntu LTS rootfs with systemd and APT signature verification
+After preparing an Ubuntu rootfs with systemd and APT signature verification
 support from authenticated Ubuntu repositories, independently verify its
 archive checksum and the compatible Linux kernel, then create an initramfs and
 start a guest:
