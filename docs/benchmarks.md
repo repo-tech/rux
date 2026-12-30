@@ -45,6 +45,17 @@ Source: elevated PowerShell run of `.\scripts\verify-ubuntu-runtime.ps1 -MemoryM
 | 9 | 7391 | 6733 | 107 | `hcs-forced` | pass / pass / pass |
 | 10 | 9727 | 8711 | 120 | `hcs-forced` | pass / pass / pass |
 
+## Persistent guest lifecycle verification (`--keep-alive`, 512 MiB, 2026-12-30)
+
+Source: elevated PowerShell (`rux guest run --keep-alive`, `rux guest list`, two sequential `rux guest exec` calls, `rux guest stop`) on `feature/rux-hcs-guest-vm`.
+
+- **Guest reuse confirmed:** identical `boot_id` (`da93114c-1bbb-496d-96c5-40d5e51b4a37`) and `machine_id` (`2f4604c09c93455aac9d21c3403d6bb7`) across sequential `rux guest exec` calls without reboot.
+- **Guest memory (`free -h`, 512 MiB HCS configured):**
+  - `Mem`: `386Mi` total, `220Mi` used, `168Mi` free, `154Mi` shared, `158Mi` buff/cache, `165Mi` available
+  - `Swap`: `0B`
+- **Guest filesystems (`df -h`):** `devtmpfs 166M /dev`, `tmpfs 194M /run`, `194M /dev/shm`, `194M /tmp` (initramfs/pseudo-fs only; persistent writable rootfs/VHDX not yet mounted).
+- **Shutdown:** `rux guest stop rux-p` reported `shutdown_mode=guest-graceful elapsed_ms=0` (request-send duration; note Terminal 1 performs final HCS teardown).
+
 ## Pending measurements (not yet collected)
 
 - Warm cache restore time (`rux kernel build-ubuntu-initrd` cache hit)
