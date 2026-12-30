@@ -25,6 +25,7 @@ pub struct HcsSerialConsole {
     pipe: std::fs::File,
     #[cfg(windows)]
     capture: Option<std::fs::File>,
+    #[cfg(windows)]
     pending: Vec<u8>,
     serial_tail: Vec<u8>,
     serial_bytes_read: usize,

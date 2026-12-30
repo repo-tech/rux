@@ -1,8 +1,12 @@
 use std::{fmt, path::Path};
 
+#[cfg(target_os = "windows")]
 const FOLDER_KEY: &str = r"Software\Classes\Directory\shell\OpenInRux";
+#[cfg(target_os = "windows")]
 const FOLDER_CMD_KEY: &str = r"Software\Classes\Directory\shell\OpenInRux\command";
+#[cfg(target_os = "windows")]
 const BG_KEY: &str = r"Software\Classes\Directory\Background\shell\OpenInRux";
+#[cfg(target_os = "windows")]
 const BG_CMD_KEY: &str = r"Software\Classes\Directory\Background\shell\OpenInRux\command";
 const MENU_LABEL: &str = "Open in Rux";
 
