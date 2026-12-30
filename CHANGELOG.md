@@ -42,6 +42,9 @@
 
 ### Added
 
+- Verified 10/10 consecutive Ubuntu 27.04 HCS boots (`512 MiB`, `systemd`
+  PID 1, tmpfs/symlink/hard-link checks, child exit code `7`; median ready
+  `8138.5 ms`, median forced shutdown `128 ms`).
 - Verified end-to-end Ubuntu 27.04 (`Tenacious T-Rex`) HCS `LinuxKernelDirect`
   boot to `systemd 263-1ubuntu1` PID 1 (`3.551s`), serial autologin, and framed
   command execution (`uname -a; id; cat /etc/os-release`).
