@@ -76,6 +76,14 @@ impl HcsSerialListener {
         }
     }
 
+    /// Accepts a single client connection on this named pipe and returns the
+    /// raw duplex handle for control-plane IPC.
+    #[cfg(windows)]
+    pub fn accept_raw(self, timeout: Duration) -> io::Result<std::fs::File> {
+        let console = self.accept(timeout)?;
+        Ok(console.pipe)
+    }
+
     pub fn accept(self, timeout: Duration) -> io::Result<HcsSerialConsole> {
         #[cfg(windows)]
         {
@@ -198,6 +206,26 @@ impl HcsSerialConsole {
         #[cfg(not(windows))]
         {
             let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HCS serial consoles require Windows",
+            ))
+        }
+    }
+
+    /// Sends a guest-initiated graceful poweroff request over the serial console.
+    /// Does not wait for the frame completion marker since the guest halts.
+    pub fn request_graceful_poweroff(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            self.pipe.write_all(b"poweroff\n")?;
+            self.pipe.flush()?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "HCS serial consoles require Windows",

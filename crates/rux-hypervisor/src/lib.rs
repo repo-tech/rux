@@ -1,3 +1,9 @@
+mod guest_state;
+pub use guest_state::{
+    control_pipe_path, now_epoch_seconds, GuestControlRequest, GuestControlResponse, GuestRecord,
+    GuestRegistry, ShutdownMode,
+};
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -5,7 +11,7 @@ use thiserror::Error;
 
 pub const DEFAULT_GUEST_CPUS: u32 = 1;
 pub const DEFAULT_GUEST_MEMORY_MB: u32 = 512;
-pub const MIN_GUEST_MEMORY_MB: u32 = 512;
+pub const MIN_GUEST_MEMORY_MB: u32 = 256;
 pub const MAX_GUEST_MEMORY_MB: u32 = 2048;
 pub const DEFAULT_STARTUP_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECONDS: u64 = 15;

@@ -87,7 +87,7 @@ enum DistroCommands {
 
 #[derive(Debug, Subcommand)]
 enum GuestCommands {
-    /// Boot a supplied Linux kernel/initramfs and open its serial Bash shell.
+    /// Boot a supplied Linux kernel/initramfs and run a command, interactive shell, or persistent host.
     Run {
         /// Linux kernel image accepted by HCS LinuxKernelDirect.
         #[arg(long)]
@@ -101,10 +101,16 @@ enum GuestCommands {
         /// Optional command to execute instead of starting an interactive shell.
         #[arg(long)]
         command: Option<String>,
+        /// Keep the serial console attached interactively.
+        #[arg(long, default_value_t = false)]
+        interactive: bool,
+        /// Keep the guest running after boot and serve `rux guest exec/stop` over a local named pipe.
+        #[arg(long, default_value_t = false)]
+        keep_alive: bool,
         /// Number of virtual CPUs.
         #[arg(long, default_value_t = DEFAULT_GUEST_CPUS)]
         cpus: u32,
-        /// Guest memory in MiB.
+        /// Guest memory in MiB (256..=2048).
         #[arg(long, default_value_t = DEFAULT_GUEST_MEMORY_MB)]
         memory_mb: u32,
         /// Deadline for console connection and guest readiness.
@@ -113,6 +119,35 @@ enum GuestCommands {
         /// Deadline for graceful shutdown and forced termination fallback.
         #[arg(long, default_value_t = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)]
         shutdown_timeout_seconds: u64,
+    },
+    /// List registered persistent guests.
+    List,
+    /// Execute a command inside a running persistent guest.
+    Exec {
+        /// Name of the running guest.
+        name: String,
+        /// Command timeout in seconds.
+        #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECONDS)]
+        timeout_seconds: u64,
+        /// Command and arguments to run inside the guest.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Gracefully stop a running persistent guest.
+    Stop {
+        /// Name of the running guest.
+        name: String,
+        /// Shutdown timeout in seconds.
+        #[arg(long, default_value_t = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)]
+        timeout_seconds: u64,
+    },
+    /// Restart a registered persistent guest using its recorded configuration.
+    Restart {
+        /// Name of the guest to restart.
+        name: String,
+        /// Shutdown timeout in seconds.
+        #[arg(long, default_value_t = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)]
+        timeout_seconds: u64,
     },
 }
 
@@ -207,6 +242,8 @@ fn guest(command: GuestCommands) -> anyhow::Result<()> {
             initrd,
             name,
             command,
+            interactive,
+            keep_alive,
             cpus,
             memory_mb,
             timeout_seconds,
@@ -216,11 +253,27 @@ fn guest(command: GuestCommands) -> anyhow::Result<()> {
             initrd,
             name,
             command,
+            interactive,
+            keep_alive,
             cpus,
             memory_mb,
             timeout_seconds,
             shutdown_timeout_seconds,
         }),
+        GuestCommands::List => guest_list(),
+        GuestCommands::Exec {
+            name,
+            timeout_seconds,
+            command,
+        } => guest_exec(&name, &command.join(" "), timeout_seconds),
+        GuestCommands::Stop {
+            name,
+            timeout_seconds,
+        } => guest_stop(&name, timeout_seconds),
+        GuestCommands::Restart {
+            name,
+            timeout_seconds,
+        } => guest_restart(&name, timeout_seconds),
     }
 }
 
@@ -229,6 +282,8 @@ struct GuestRunOptions {
     initrd: std::path::PathBuf,
     name: String,
     command: Option<String>,
+    interactive: bool,
+    keep_alive: bool,
     cpus: u32,
     memory_mb: u32,
     timeout_seconds: u64,
@@ -241,6 +296,8 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
         initrd,
         name,
         command,
+        interactive,
+        keep_alive,
         cpus,
         memory_mb,
         timeout_seconds,
@@ -252,7 +309,8 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
     if shutdown_timeout_seconds == 0 || shutdown_timeout_seconds > 300 {
         anyhow::bail!("--shutdown-timeout-seconds must be between 1 and 300");
     }
-    let startup_deadline = std::time::Instant::now() + Duration::from_secs(timeout_seconds);
+    let boot_started = std::time::Instant::now();
+    let startup_deadline = boot_started + Duration::from_secs(timeout_seconds);
     let pipe_path = std::path::PathBuf::from(format!(
         r"\\.\pipe\rux-{name}-{}-{}",
         std::process::id(),
@@ -270,8 +328,8 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
         cpus,
         memory_mb,
         boot_disk_path: None,
-        kernel_path: Some(kernel),
-        initrd_path: Some(initrd),
+        kernel_path: Some(kernel.clone()),
+        initrd_path: Some(initrd.clone()),
         kernel_cmdline: None,
         console_pipe_path: Some(pipe_path),
     };
@@ -284,6 +342,8 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
             .start_vm_with_timeout(&name, remaining)
             .map_err(anyhow::Error::from)
     });
+    let registry = rux_hypervisor::GuestRegistry::open_default();
+    let mut requested_graceful = false;
     let session_result = match start_result {
         Ok(_) => {
             let result = (|| {
@@ -294,12 +354,40 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
                 let boot_log = console.wait_ready(remaining_until(startup_deadline)?)?;
                 eprintln!(
                     "guest_ready_after_ms={}",
-                    startup_deadline.elapsed().as_millis()
+                    boot_started.elapsed().as_millis()
                 );
                 if !boot_log.is_empty() {
                     eprint!("{}", String::from_utf8_lossy(&boot_log));
                 }
-                if let Some(command) = command {
+                if keep_alive {
+                    let idle_shutdown_seconds = rux_config::RuxConfig::load()
+                        .map(|(cfg, _)| cfg.runtime.idle_shutdown_seconds)
+                        .unwrap_or(300);
+                    let ctl_pipe = rux_hypervisor::control_pipe_path(&name);
+                    let record = rux_hypervisor::GuestRecord {
+                        name: name.clone(),
+                        pid: std::process::id(),
+                        control_pipe: ctl_pipe.clone(),
+                        kernel_path: kernel.clone(),
+                        initrd_path: initrd.clone(),
+                        cpus,
+                        memory_mb,
+                        state: rux_hypervisor::VmState::Running,
+                        started_at_epoch_s: rux_hypervisor::now_epoch_seconds(),
+                        shutdown_mode: None,
+                        idle_shutdown_seconds,
+                    };
+                    registry.save(&record)?;
+                    eprintln!("guest_persistent=true control_pipe={}", ctl_pipe.display());
+                    let serve_result = serve_guest_control(
+                        &ctl_pipe,
+                        &record,
+                        &mut console,
+                        &mut requested_graceful,
+                    );
+                    let _ = registry.remove(&name);
+                    serve_result
+                } else if let Some(command) = command {
                     let output = console.execute(&command, Duration::from_secs(timeout_seconds))?;
                     std::io::stdout().lock().write_all(&output.stdout)?;
                     if output.exit_code != 0 {
@@ -307,6 +395,7 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
                     }
                     Ok(())
                 } else {
+                    let _ = interactive;
                     console.interactive().map_err(anyhow::Error::from)
                 }
             })();
@@ -325,8 +414,13 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
         {
             cleanup_errors.push(format!("stop failed: {error}"));
         } else {
+            let mode = if requested_graceful {
+                rux_hypervisor::ShutdownMode::GuestGraceful
+            } else {
+                rux_hypervisor::ShutdownMode::HcsForced
+            };
             eprintln!(
-                "guest_shutdown_after_ms={}",
+                "shutdown_mode={mode} guest_shutdown_after_ms={}",
                 shutdown_started.elapsed().as_millis()
             );
         }
@@ -649,13 +743,198 @@ fn translate_path(input: &str) -> anyhow::Result<()> {
 }
 
 fn list_environments() -> anyhow::Result<()> {
+    let registry = rux_hypervisor::GuestRegistry::open_default();
+    let active_guests = registry.list()?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "active_guests": [],
-            "note": "Rux currently uses one-shot HCS guest sessions (no detached background daemon).",
+            "active_guests": active_guests,
             "catalog": rux_distro::catalog(),
         }))?
     );
     Ok(())
+}
+
+fn guest_list() -> anyhow::Result<()> {
+    let registry = rux_hypervisor::GuestRegistry::open_default();
+    let records = registry.list()?;
+    println!("{}", serde_json::to_string_pretty(&records)?);
+    Ok(())
+}
+
+fn guest_exec(name: &str, command: &str, timeout_seconds: u64) -> anyhow::Result<()> {
+    let registry = rux_hypervisor::GuestRegistry::open_default();
+    let record = registry
+        .load(name)?
+        .ok_or_else(|| anyhow::anyhow!("no running persistent guest named '{name}' found"))?;
+    let request = rux_hypervisor::GuestControlRequest::Exec {
+        command: command.to_owned(),
+        timeout_seconds,
+    };
+    let response = send_guest_control(&record.control_pipe, &request)?;
+    match response {
+        rux_hypervisor::GuestControlResponse::ExecResult { stdout, exit_code } => {
+            print!("{stdout}");
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
+        rux_hypervisor::GuestControlResponse::Error { message } => anyhow::bail!("{message}"),
+        other => anyhow::bail!("unexpected control response: {other:?}"),
+    }
+}
+
+fn guest_stop(name: &str, timeout_seconds: u64) -> anyhow::Result<()> {
+    let registry = rux_hypervisor::GuestRegistry::open_default();
+    let record = registry
+        .load(name)?
+        .ok_or_else(|| anyhow::anyhow!("no running persistent guest named '{name}' found"))?;
+    let request = rux_hypervisor::GuestControlRequest::Stop { timeout_seconds };
+    let response = send_guest_control(&record.control_pipe, &request)?;
+    match response {
+        rux_hypervisor::GuestControlResponse::Stopped {
+            shutdown_mode,
+            elapsed_ms,
+        } => {
+            println!("guest={name} shutdown_mode={shutdown_mode} elapsed_ms={elapsed_ms}");
+            Ok(())
+        }
+        rux_hypervisor::GuestControlResponse::Error { message } => anyhow::bail!("{message}"),
+        other => anyhow::bail!("unexpected control response: {other:?}"),
+    }
+}
+
+fn guest_restart(name: &str, timeout_seconds: u64) -> anyhow::Result<()> {
+    let registry = rux_hypervisor::GuestRegistry::open_default();
+    let record = registry
+        .load(name)?
+        .ok_or_else(|| anyhow::anyhow!("no registered guest named '{name}' found"))?;
+    let _ = guest_stop(name, timeout_seconds);
+    run_guest(GuestRunOptions {
+        kernel: record.kernel_path,
+        initrd: record.initrd_path,
+        name: record.name,
+        command: None,
+        interactive: false,
+        keep_alive: true,
+        cpus: record.cpus,
+        memory_mb: record.memory_mb,
+        timeout_seconds: DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        shutdown_timeout_seconds: timeout_seconds,
+    })
+}
+
+fn serve_guest_control(
+    pipe_path: &std::path::Path,
+    record: &rux_hypervisor::GuestRecord,
+    console: &mut rux_platform_windows::HcsSerialConsole,
+    requested_graceful: &mut bool,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::io::{BufRead, BufReader};
+        let mut last_activity = std::time::Instant::now();
+        let idle_limit = Duration::from_secs(record.idle_shutdown_seconds);
+        loop {
+            if last_activity.elapsed() >= idle_limit {
+                eprintln!(
+                    "guest_idle_shutdown_after_s={}",
+                    record.idle_shutdown_seconds
+                );
+                let _ = console.request_graceful_poweroff();
+                *requested_graceful = true;
+                return Ok(());
+            }
+            let listener = rux_platform_windows::HcsSerialListener::bind(pipe_path)?;
+            let client_pipe = match listener.accept_raw(Duration::from_secs(1)) {
+                Ok(pipe) => pipe,
+                Err(_) => continue,
+            };
+            let mut reader = BufReader::new(client_pipe.try_clone()?);
+            let mut writer = client_pipe;
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            last_activity = std::time::Instant::now();
+            if line.trim().is_empty() {
+                continue;
+            }
+            let request: rux_hypervisor::GuestControlRequest = match serde_json::from_str(&line) {
+                Ok(req) => req,
+                Err(error) => {
+                    let resp = rux_hypervisor::GuestControlResponse::Error {
+                        message: format!("invalid control request: {error}"),
+                    };
+                    let _ = writeln!(writer, "{}", serde_json::to_string(&resp)?);
+                    let _ = writer.flush();
+                    continue;
+                }
+            };
+            let response = match request {
+                rux_hypervisor::GuestControlRequest::Status => {
+                    rux_hypervisor::GuestControlResponse::Status {
+                        record: record.clone(),
+                    }
+                }
+                rux_hypervisor::GuestControlRequest::Exec {
+                    command,
+                    timeout_seconds,
+                } => match console.execute(&command, Duration::from_secs(timeout_seconds)) {
+                    Ok(output) => rux_hypervisor::GuestControlResponse::ExecResult {
+                        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                        exit_code: output.exit_code,
+                    },
+                    Err(error) => rux_hypervisor::GuestControlResponse::Error {
+                        message: error.to_string(),
+                    },
+                },
+                rux_hypervisor::GuestControlRequest::Stop { .. } => {
+                    let started = std::time::Instant::now();
+                    let _ = console.request_graceful_poweroff();
+                    *requested_graceful = true;
+                    let resp = rux_hypervisor::GuestControlResponse::Stopped {
+                        shutdown_mode: rux_hypervisor::ShutdownMode::GuestGraceful,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    };
+                    let _ = writeln!(writer, "{}", serde_json::to_string(&resp)?);
+                    let _ = writer.flush();
+                    return Ok(());
+                }
+            };
+            let _ = writeln!(writer, "{}", serde_json::to_string(&response)?);
+            let _ = writer.flush();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_path, record, console, requested_graceful);
+        anyhow::bail!("persistent HCS guest control requires Windows")
+    }
+}
+
+fn send_guest_control(
+    pipe_path: &std::path::Path,
+    request: &rux_hypervisor::GuestControlRequest,
+) -> anyhow::Result<rux_hypervisor::GuestControlResponse> {
+    #[cfg(windows)]
+    {
+        use std::io::{BufRead, BufReader};
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_path)?;
+        writeln!(pipe, "{}", serde_json::to_string(request)?)?;
+        pipe.flush()?;
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let response: rux_hypervisor::GuestControlResponse = serde_json::from_str(&line)?;
+        Ok(response)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_path, request);
+        anyhow::bail!("persistent HCS guest control requires Windows")
+    }
 }

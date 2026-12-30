@@ -59,9 +59,9 @@ impl RuxConfig {
                 "runtime.cpus must be between 1 and 64".to_string(),
             ));
         }
-        if !(512..=2048).contains(&self.runtime.memory_mb) {
+        if !(256..=2048).contains(&self.runtime.memory_mb) {
             return Err(ConfigError::Invalid(
-                "runtime.memory_mb must be between 512 and 2048".to_string(),
+                "runtime.memory_mb must be between 256 and 2048".to_string(),
             ));
         }
         if !(10..=86_400).contains(&self.runtime.idle_shutdown_seconds) {
@@ -150,7 +150,7 @@ mod tests {
         config.runtime.memory_mb = 2049;
         assert!(config.validate().is_err());
 
-        config.runtime.memory_mb = 511;
+        config.runtime.memory_mb = 255;
         assert!(config.validate().is_err());
     }
 }
