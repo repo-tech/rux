@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   linux-portable:
@@ -25,4 +26,17 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --release -p rux-cli
+
+  windows-hcs-ubuntu-integration:
+    if: ${{ github.event_name == 'workflow_dispatch' && vars.RUX_HCS_INTEGRATION_RUNNER == 'true' }}
+    runs-on: [self-hosted, Windows, X64, rux-hcs-ubuntu]
+    env:
+      RUX_LINUX_KERNEL: ${{ vars.RUX_LINUX_KERNEL }}
+      RUX_UBUNTU_ROOTFS: ${{ vars.RUX_UBUNTU_ROOTFS }}
+      RUX_UBUNTU_ROOTFS_SHA256: ${{ vars.RUX_UBUNTU_ROOTFS_SHA256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Boot Ubuntu and execute real guest commands
+        run: cargo test -p rux-cli --test hcs_ubuntu_guest -- --ignored --nocapture
 

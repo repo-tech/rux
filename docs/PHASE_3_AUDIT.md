@@ -4,7 +4,9 @@
 
 - Primary branch: `main`
 - Latest pre-Phase-3 commit: `3dd3355`
-- Existing release: `v0.2.0`
+- Latest tag/release: `v0.2.0`; its `rux.exe` is the Phase 2 diagnostics
+  foundation, not the current HCS lifecycle.
+- Current development branch: `feature/rux-hcs-guest-vm`
 - Existing CI: Linux portable and Windows jobs
 - Existing license: Apache-2.0
 
@@ -54,3 +56,24 @@ This is not evidence that the disk is bootable or that a Linux guest started.
 Rux does not yet provision a kernel, initramfs, root filesystem, persistent
 service, guest readiness channel, guest command API, networking, or Docker
 Engine. VM handles/state are in-process and are lost when the backend exits.
+
+## Development host verification
+
+Read-only checks on 2026-12-28 observed Windows 10 Home Single Language,
+build 19045, x64, with an Intel Core i3-7020U. `vmcompute` and HNS were running;
+the `vmms` service was absent. `WinHvPlatform.dll` and `computecore.dll` are
+present, and Rux can load the HCS client exports.
+
+Host virtualization signals conflict: `systeminfo` and
+`Win32_ComputerSystem.HypervisorPresent` report a hypervisor, while
+`Win32_Processor` reports firmware virtualization, VM monitor extensions, and
+SLAT as false; `IsProcessorFeaturePresent` returned false for the documented
+SLAT (20) and firmware virtualization (21) feature checks as well. Optional-
+feature queries failed because this process is not elevated. Therefore
+BIOS/firmware and Windows feature state remain unresolved, and no actual VM
+creation or Linux boot has been verified. DLL presence must not be treated as
+proof of hypervisor readiness.
+
+The current CLI reports `hypervisor=unknown` and `virtualization_enabled: null`
+when it cannot establish those states. This avoids presenting a client API DLL
+as proof that a VM can run.

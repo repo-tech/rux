@@ -3,6 +3,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub const DEFAULT_GUEST_CPUS: u32 = 1;
+pub const DEFAULT_GUEST_MEMORY_MB: u32 = 512;
+pub const MIN_GUEST_MEMORY_MB: u32 = 512;
+pub const MAX_GUEST_MEMORY_MB: u32 = 2048;
+pub const DEFAULT_STARTUP_TIMEOUT_SECONDS: u64 = 120;
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECONDS: u64 = 15;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmConfig {
     pub name: String,
@@ -10,6 +17,14 @@ pub struct VmConfig {
     pub memory_mb: u32,
     #[serde(default)]
     pub boot_disk_path: Option<PathBuf>,
+    #[serde(default)]
+    pub kernel_path: Option<PathBuf>,
+    #[serde(default)]
+    pub initrd_path: Option<PathBuf>,
+    #[serde(default)]
+    pub kernel_cmdline: Option<String>,
+    #[serde(default)]
+    pub console_pipe_path: Option<PathBuf>,
 }
 
 impl VmConfig {
@@ -31,9 +46,41 @@ impl VmConfig {
                 "VM CPU count must be between 1 and 64".to_string(),
             ));
         }
-        if !(128..=32768).contains(&self.memory_mb) {
+        if !(MIN_GUEST_MEMORY_MB..=MAX_GUEST_MEMORY_MB).contains(&self.memory_mb) {
+            return Err(LifecycleError::InvalidConfiguration(format!(
+                "VM memory must be between {MIN_GUEST_MEMORY_MB} and {MAX_GUEST_MEMORY_MB} MB"
+            )));
+        }
+        let direct_boot_fields = [
+            self.kernel_path.is_some(),
+            self.initrd_path.is_some(),
+            self.console_pipe_path.is_some(),
+        ];
+        if direct_boot_fields.iter().any(|field| *field)
+            && !direct_boot_fields.iter().all(|field| *field)
+        {
             return Err(LifecycleError::InvalidConfiguration(
-                "VM memory must be between 128 and 32768 MB".to_string(),
+                "Linux direct boot requires kernel_path, initrd_path, and console_pipe_path"
+                    .to_string(),
+            ));
+        }
+        if self.kernel_cmdline.is_some() && self.kernel_path.is_none() {
+            return Err(LifecycleError::InvalidConfiguration(
+                "kernel_cmdline is only valid for Linux direct boot".to_string(),
+            ));
+        }
+        if self
+            .kernel_cmdline
+            .as_ref()
+            .is_some_and(|cmdline| cmdline.len() > 4096 || cmdline.contains('\0'))
+        {
+            return Err(LifecycleError::InvalidConfiguration(
+                "kernel command line must be at most 4096 bytes and contain no NUL".to_string(),
+            ));
+        }
+        if self.kernel_path.is_some() && self.boot_disk_path.is_some() {
+            return Err(LifecycleError::InvalidConfiguration(
+                "select either Linux direct boot or a VHDX boot disk, not both".to_string(),
             ));
         }
         Ok(())
@@ -73,7 +120,7 @@ pub struct BackendCapabilities {
     pub kind: BackendKind,
     pub available: bool,
     pub host_version_supported: bool,
-    pub virtualization_enabled: bool,
+    pub virtualization_enabled: Option<bool>,
     pub elevated_verification_required: bool,
     pub detail: String,
 }
@@ -156,7 +203,7 @@ impl HypervisorBackend for MockBackend {
             kind: BackendKind::Mock,
             available: true,
             host_version_supported: true,
-            virtualization_enabled: true,
+            virtualization_enabled: None,
             elevated_verification_required: false,
             detail: "deterministic portable test backend".to_string(),
         }
@@ -262,6 +309,10 @@ mod tests {
             cpus: 2,
             memory_mb: 2048,
             boot_disk_path: None,
+            kernel_path: None,
+            initrd_path: None,
+            kernel_cmdline: None,
+            console_pipe_path: None,
         }
     }
 
@@ -286,7 +337,7 @@ mod tests {
             Err(LifecycleError::AlreadyExists(_))
         ));
         let mut invalid = valid_config();
-        invalid.memory_mb = 127;
+        invalid.memory_mb = MIN_GUEST_MEMORY_MB - 1;
         assert!(matches!(
             backend.create_vm(invalid),
             Err(LifecycleError::InvalidConfiguration(_))
@@ -302,7 +353,7 @@ mod tests {
             Err(LifecycleError::InvalidConfiguration(_))
         ));
         config.cpus = 2;
-        config.memory_mb = 32769;
+        config.memory_mb = MAX_GUEST_MEMORY_MB + 1;
         assert!(matches!(
             config.validate(),
             Err(LifecycleError::InvalidConfiguration(_))

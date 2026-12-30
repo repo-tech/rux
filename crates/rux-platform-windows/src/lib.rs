@@ -1,7 +1,16 @@
 use rux_core::{BackendKind, Platform, PlatformCapabilities, RuxError, RuxErrorKind};
 use rux_hypervisor::{
     BackendCapabilities as HypervisorCapabilities, BackendKind as HypervisorKind,
-    HypervisorBackend, LifecycleError, VmConfig, VmState,
+    HypervisorBackend, LifecycleError, VmConfig, VmState, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    DEFAULT_STARTUP_TIMEOUT_SECONDS,
+};
+use std::time::Duration;
+mod console;
+mod explorer;
+pub use console::{GuestCommandOutput, HcsSerialConsole, HcsSerialListener};
+pub use explorer::{
+    explorer_menu_status, install_explorer_menu, uninstall_explorer_menu, ExplorerError,
+    ExplorerStatus,
 };
 #[cfg(any(target_os = "windows", test))]
 mod hcs_vm;
@@ -35,6 +44,118 @@ impl HostComputeSystemBackend {
             hcs: None,
         }
     }
+
+    /// Returns the serial console named-pipe path for a guest, if known.
+    ///
+    /// The HCS backend currently tracks guests in this process only.
+    pub fn console_pipe_path(
+        &self,
+        name: &str,
+    ) -> Result<Option<std::path::PathBuf>, LifecycleError> {
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_ref()
+                .ok_or(LifecycleError::NotInitialized)?
+                .console_pipe_path(name)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
+
+    pub fn create_vm_with_timeout(
+        &mut self,
+        config: VmConfig,
+        timeout: Duration,
+    ) -> Result<VmState, LifecycleError> {
+        let timeout_ms = timeout_to_ms(timeout)?;
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .create(config, timeout_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (config, timeout_ms);
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
+
+    pub fn start_vm_with_timeout(
+        &mut self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<VmState, LifecycleError> {
+        let timeout_ms = timeout_to_ms(timeout)?;
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .start(name, timeout_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (name, timeout_ms);
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
+
+    pub fn stop_vm_with_timeout(
+        &mut self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<VmState, LifecycleError> {
+        let timeout_ms = timeout_to_ms(timeout)?;
+        if !self.initialized {
+            return Err(LifecycleError::NotInitialized);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hcs
+                .as_mut()
+                .ok_or(LifecycleError::NotInitialized)?
+                .stop(name, timeout_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (name, timeout_ms);
+            Err(LifecycleError::UnsupportedHost(
+                "Host Compute System requires Windows".into(),
+            ))
+        }
+    }
+}
+
+fn timeout_to_ms(timeout: Duration) -> Result<u32, LifecycleError> {
+    u32::try_from(timeout.as_millis())
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            LifecycleError::InvalidConfiguration(
+                "HCS operation timeout must be between 1 ms and 49 days".into(),
+            )
+        })
 }
 
 impl Default for WindowsHypervisorPlatformBackend {
@@ -70,18 +191,18 @@ impl Platform for WindowsPlatform {
             .and_then(|value| value.parse().ok())
             .unwrap_or_else(read_windows_build);
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let virtualization_dll_present = std::path::Path::new(&system_root)
-            .join("System32")
-            .join("vmcompute.dll")
-            .is_file();
+        let system32 = std::path::Path::new(&system_root).join("System32");
+        let whp_api_present = system32.join("WinHvPlatform.dll").is_file();
+        let hcs_api_present = system32.join("computecore.dll").is_file();
+        let virtualization_dll_present = whp_api_present || hcs_api_present;
 
         Ok(PlatformCapabilities {
             os_name: "Microsoft Windows".to_string(),
             os_build,
             architecture,
-            hypervisor_detected: virtualization_dll_present,
+            hypervisor_detected: None,
             virtualization_dll_present,
-            backend: if os_build >= 18362 && virtualization_dll_present {
+            backend: if os_build >= 18362 && whp_api_present {
                 BackendKind::WindowsHypervisorPlatform
             } else {
                 BackendKind::Unavailable
@@ -108,10 +229,10 @@ impl HypervisorBackend for WindowsHypervisorPlatformBackend {
                 kind: HypervisorKind::WindowsHypervisorPlatform,
                 available: dll_present,
                 host_version_supported: read_windows_build() >= 18362,
-                virtualization_enabled: false,
+                virtualization_enabled: None,
                 elevated_verification_required: true,
                 detail: if dll_present {
-                    "WinHvPlatform.dll found; feature and firmware state require elevated verification"
+                    "WinHvPlatform.dll found; firmware and feature state are unknown, and actual partition creation is unverified"
                         .to_string()
                 } else {
                     "WinHvPlatform.dll is unavailable".to_string()
@@ -124,7 +245,7 @@ impl HypervisorBackend for WindowsHypervisorPlatformBackend {
                 kind: HypervisorKind::WindowsHypervisorPlatform,
                 available: false,
                 host_version_supported: false,
-                virtualization_enabled: false,
+                virtualization_enabled: None,
                 elevated_verification_required: false,
                 detail: "Windows Hypervisor Platform is unavailable on this host".to_string(),
             }
@@ -368,10 +489,10 @@ impl HypervisorBackend for HostComputeSystemBackend {
                 kind: HypervisorKind::HostComputeSystem,
                 available: dll_present,
                 host_version_supported: read_windows_build() >= 17763,
-                virtualization_enabled: false,
+                virtualization_enabled: None,
                 elevated_verification_required: true,
                 detail: if dll_present {
-                    "computecore.dll found; HCS exports require feature and privilege verification"
+                    "computecore.dll found; HCS exports can load, but VM creation capability is unverified"
                         .to_string()
                 } else {
                     "computecore.dll is unavailable".to_string()
@@ -384,7 +505,7 @@ impl HypervisorBackend for HostComputeSystemBackend {
                 kind: HypervisorKind::HostComputeSystem,
                 available: false,
                 host_version_supported: false,
-                virtualization_enabled: false,
+                virtualization_enabled: None,
                 elevated_verification_required: false,
                 detail: "Host Compute System is unavailable on this host".to_string(),
             }
@@ -421,63 +542,15 @@ impl HypervisorBackend for HostComputeSystemBackend {
     }
 
     fn create_vm(&mut self, config: VmConfig) -> Result<VmState, LifecycleError> {
-        if !self.initialized {
-            return Err(LifecycleError::NotInitialized);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hcs
-                .as_mut()
-                .ok_or(LifecycleError::NotInitialized)?
-                .create(config)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = config;
-            Err(LifecycleError::UnsupportedHost(
-                "Host Compute System requires Windows".into(),
-            ))
-        }
+        self.create_vm_with_timeout(config, Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECONDS))
     }
 
     fn start_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
-        if !self.initialized {
-            return Err(LifecycleError::NotInitialized);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hcs
-                .as_mut()
-                .ok_or(LifecycleError::NotInitialized)?
-                .start(name)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = name;
-            Err(LifecycleError::UnsupportedHost(
-                "Host Compute System requires Windows".into(),
-            ))
-        }
+        self.start_vm_with_timeout(name, Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECONDS))
     }
 
     fn stop_vm(&mut self, name: &str) -> Result<VmState, LifecycleError> {
-        if !self.initialized {
-            return Err(LifecycleError::NotInitialized);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hcs
-                .as_mut()
-                .ok_or(LifecycleError::NotInitialized)?
-                .stop(name)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = name;
-            Err(LifecycleError::UnsupportedHost(
-                "Host Compute System requires Windows".into(),
-            ))
-        }
+        self.stop_vm_with_timeout(name, Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECONDS))
     }
 
     fn status(&self, name: &str) -> Result<VmState, LifecycleError> {
@@ -603,6 +676,14 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn client_dll_presence_does_not_claim_a_running_hypervisor() {
+        let capabilities = WindowsPlatform.capabilities().unwrap();
+        assert!(capabilities.virtualization_dll_present);
+        assert_eq!(capabilities.hypervisor_detected, None);
+    }
+
     #[test]
     fn whp_initialization_is_not_reported_as_running() {
         let mut backend = WindowsHypervisorPlatformBackend::new();
@@ -619,6 +700,7 @@ mod tests {
     fn hcs_probe_never_reports_a_running_guest() {
         let mut backend = HostComputeSystemBackend::new();
         let result = backend.initialize();
+        assert_eq!(backend.capabilities().virtualization_enabled, None);
         if cfg!(target_os = "windows") {
             assert!(
                 result.is_ok()
@@ -669,8 +751,12 @@ mod tests {
                 backend.create_vm(VmConfig {
                     name: "test-vm".into(),
                     cpus: 1,
-                    memory_mb: 128,
+                    memory_mb: 512,
                     boot_disk_path: None,
+                    kernel_path: None,
+                    initrd_path: None,
+                    kernel_cmdline: None,
+                    console_pipe_path: None,
                 }),
                 Err(LifecycleError::InvalidConfiguration(_))
             ));
@@ -686,8 +772,12 @@ mod tests {
         let config = VmConfig {
             name: "rux-phase2-test".to_string(),
             cpus: 1,
-            memory_mb: 128,
+            memory_mb: 512,
             boot_disk_path: None,
+            kernel_path: None,
+            initrd_path: None,
+            kernel_cmdline: None,
+            console_pipe_path: None,
         };
         let state = backend.create_vm(config).unwrap();
         assert_eq!(state, VmState::Created);

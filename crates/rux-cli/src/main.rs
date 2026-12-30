@@ -1,9 +1,14 @@
 use clap::{Parser, Subcommand};
 use rux_core::{CapabilityStatus, DoctorCheck, Platform};
-use rux_hypervisor::HypervisorBackend;
-use rux_platform_windows::HostComputeSystemBackend;
+use rux_hypervisor::{
+    HypervisorBackend, VmConfig, DEFAULT_GUEST_CPUS, DEFAULT_GUEST_MEMORY_MB,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECONDS, DEFAULT_STARTUP_TIMEOUT_SECONDS,
+};
 use rux_platform_windows::WindowsHypervisorPlatformBackend;
 use rux_platform_windows::WindowsPlatform;
+use rux_platform_windows::{HcsSerialListener, HostComputeSystemBackend};
+use std::io::Write;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(name = "rux", version, about = "Rust-native Linux runtime for Windows")]
@@ -32,6 +37,11 @@ enum Commands {
         #[command(subcommand)]
         command: DistroCommands,
     },
+    /// Run a Linux direct-boot guest with a serial shell.
+    Guest {
+        #[command(subcommand)]
+        command: GuestCommands,
+    },
     /// Kernel artifact operations.
     Kernel {
         #[command(subcommand)]
@@ -42,6 +52,23 @@ enum Commands {
         #[command(subcommand)]
         command: ApiCommands,
     },
+    /// Manage the boot artifact cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
+    /// Manage optional Windows Explorer context menu integration.
+    Explorer {
+        #[command(subcommand)]
+        command: ExplorerCommands,
+    },
+    /// Translate a Windows path to its guest mount path (/mnt/<drive>/...).
+    Path {
+        /// Windows drive-letter path (for example C:\Projects\demo).
+        path: String,
+    },
+    /// List available guest environments.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -59,6 +86,37 @@ enum DistroCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum GuestCommands {
+    /// Boot a supplied Linux kernel/initramfs and open its serial Bash shell.
+    Run {
+        /// Linux kernel image accepted by HCS LinuxKernelDirect.
+        #[arg(long)]
+        kernel: std::path::PathBuf,
+        /// Initramfs containing a Linux guest and the Rux serial-ready marker.
+        #[arg(long)]
+        initrd: std::path::PathBuf,
+        /// Unique HCS VM name.
+        #[arg(long)]
+        name: String,
+        /// Optional command to execute instead of starting an interactive shell.
+        #[arg(long)]
+        command: Option<String>,
+        /// Number of virtual CPUs.
+        #[arg(long, default_value_t = DEFAULT_GUEST_CPUS)]
+        cpus: u32,
+        /// Guest memory in MiB.
+        #[arg(long, default_value_t = DEFAULT_GUEST_MEMORY_MB)]
+        memory_mb: u32,
+        /// Deadline for console connection and guest readiness.
+        #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECONDS)]
+        timeout_seconds: u64,
+        /// Deadline for graceful shutdown and forced termination fallback.
+        #[arg(long, default_value_t = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)]
+        shutdown_timeout_seconds: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum KernelCommands {
     /// Verify a local kernel file and print its SHA-256 checksum.
     Verify {
@@ -66,12 +124,52 @@ enum KernelCommands {
         #[arg(long)]
         path: std::path::PathBuf,
     },
+    /// Build a systemd-based initramfs from a verified Ubuntu rootfs archive.
+    BuildUbuntuInitrd {
+        /// Ubuntu root filesystem tar.gz archive.
+        #[arg(long)]
+        rootfs: std::path::PathBuf,
+        /// Independently obtained SHA-256 for the rootfs archive.
+        #[arg(long)]
+        sha256: String,
+        /// New initramfs output path (must not already exist).
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum ApiCommands {
     /// Print the versioned Rux integration contract.
     Info,
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommands {
+    /// Show boot artifact cache location, entry count, size, and hit/miss stats.
+    Status,
+    /// Print boot artifact cache hit/miss and time-saved counters as JSON.
+    Stats,
+    /// Delete cached initramfs artifacts and reset cache counters.
+    Clear,
+    /// Verify SHA-256 integrity of every cached artifact.
+    Verify,
+    /// Evict oldest cached artifacts until total size fits within budget.
+    Clean {
+        /// Optional maximum cache size in MiB (defaults to runtime.cache_max_mb).
+        #[arg(long)]
+        max_mb: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExplorerCommands {
+    /// Register per-user 'Open in Rux' context menu entries in HKCU.
+    Install,
+    /// Remove only Rux's own 'Open in Rux' context menu entries from HKCU.
+    Uninstall,
+    /// Show whether 'Open in Rux' context menu entries are registered.
+    Status,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -91,10 +189,193 @@ fn main() -> anyhow::Result<()> {
         Commands::Status => status()?,
         Commands::Backend { command } => backend(command)?,
         Commands::Distro { command } => distro(command)?,
+        Commands::Guest { command } => guest(command)?,
         Commands::Kernel { command } => kernel(command)?,
         Commands::Api { command } => api(command)?,
+        Commands::Cache { command } => cache(command)?,
+        Commands::Explorer { command } => explorer(command)?,
+        Commands::Path { path } => translate_path(&path)?,
+        Commands::List => list_environments()?,
     }
     Ok(())
+}
+
+fn guest(command: GuestCommands) -> anyhow::Result<()> {
+    match command {
+        GuestCommands::Run {
+            kernel,
+            initrd,
+            name,
+            command,
+            cpus,
+            memory_mb,
+            timeout_seconds,
+            shutdown_timeout_seconds,
+        } => run_guest(GuestRunOptions {
+            kernel,
+            initrd,
+            name,
+            command,
+            cpus,
+            memory_mb,
+            timeout_seconds,
+            shutdown_timeout_seconds,
+        }),
+    }
+}
+
+struct GuestRunOptions {
+    kernel: std::path::PathBuf,
+    initrd: std::path::PathBuf,
+    name: String,
+    command: Option<String>,
+    cpus: u32,
+    memory_mb: u32,
+    timeout_seconds: u64,
+    shutdown_timeout_seconds: u64,
+}
+
+fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
+    let GuestRunOptions {
+        kernel,
+        initrd,
+        name,
+        command,
+        cpus,
+        memory_mb,
+        timeout_seconds,
+        shutdown_timeout_seconds,
+    } = options;
+    if timeout_seconds == 0 || timeout_seconds > 3600 {
+        anyhow::bail!("--timeout-seconds must be between 1 and 3600");
+    }
+    if shutdown_timeout_seconds == 0 || shutdown_timeout_seconds > 300 {
+        anyhow::bail!("--shutdown-timeout-seconds must be between 1 and 300");
+    }
+    let startup_deadline = std::time::Instant::now() + Duration::from_secs(timeout_seconds);
+    let pipe_path = std::path::PathBuf::from(format!(
+        r"\\.\pipe\rux-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let listener = HcsSerialListener::bind(&pipe_path)?;
+    let mut backend = HostComputeSystemBackend::new();
+    backend
+        .initialize()
+        .map_err(|error| anyhow::anyhow!("could not initialize the HCS backend: {error}"))?;
+    let config = VmConfig {
+        name: name.clone(),
+        cpus,
+        memory_mb,
+        boot_disk_path: None,
+        kernel_path: Some(kernel),
+        initrd_path: Some(initrd),
+        kernel_cmdline: None,
+        console_pipe_path: Some(pipe_path),
+    };
+    backend
+        .create_vm_with_timeout(config, remaining_until(startup_deadline)?)
+        .map_err(|error| anyhow::anyhow!("could not create HCS guest '{name}': {error}"))?;
+
+    let start_result = remaining_until(startup_deadline).and_then(|remaining| {
+        backend
+            .start_vm_with_timeout(&name, remaining)
+            .map_err(anyhow::Error::from)
+    });
+    let session_result = match start_result {
+        Ok(_) => {
+            let result = (|| {
+                let mut console = listener.accept(remaining_until(startup_deadline)?)?;
+                let serial_log = serial_log_path(&name);
+                console.capture_to(&serial_log)?;
+                eprintln!("serial_log={}", serial_log.display());
+                let boot_log = console.wait_ready(remaining_until(startup_deadline)?)?;
+                eprintln!(
+                    "guest_ready_after_ms={}",
+                    startup_deadline.elapsed().as_millis()
+                );
+                if !boot_log.is_empty() {
+                    eprint!("{}", String::from_utf8_lossy(&boot_log));
+                }
+                if let Some(command) = command {
+                    let output = console.execute(&command, Duration::from_secs(timeout_seconds))?;
+                    std::io::stdout().lock().write_all(&output.stdout)?;
+                    if output.exit_code != 0 {
+                        anyhow::bail!("guest command exited with status {}", output.exit_code);
+                    }
+                    Ok(())
+                } else {
+                    console.interactive().map_err(anyhow::Error::from)
+                }
+            })();
+            result
+        }
+        Err(error) => Err(anyhow::anyhow!(
+            "could not start HCS guest '{name}': {error}"
+        )),
+    };
+
+    let mut cleanup_errors = Vec::new();
+    if matches!(backend.status(&name), Ok(rux_hypervisor::VmState::Running)) {
+        let shutdown_started = std::time::Instant::now();
+        if let Err(error) =
+            backend.stop_vm_with_timeout(&name, Duration::from_secs(shutdown_timeout_seconds))
+        {
+            cleanup_errors.push(format!("stop failed: {error}"));
+        } else {
+            eprintln!(
+                "guest_shutdown_after_ms={}",
+                shutdown_started.elapsed().as_millis()
+            );
+        }
+    }
+    if let Err(error) = backend.delete_vm(&name) {
+        cleanup_errors.push(format!("delete failed: {error}"));
+    }
+
+    match (session_result, cleanup_errors.is_empty()) {
+        (Ok(()), true) => Ok(()),
+        (Ok(()), false) => anyhow::bail!(
+            "guest session completed, but cleanup failed: {}",
+            cleanup_errors.join("; ")
+        ),
+        (Err(error), true) => Err(error),
+        (Err(error), false) => Err(anyhow::anyhow!(
+            "{error}; cleanup also failed: {}",
+            cleanup_errors.join("; ")
+        )),
+    }
+}
+
+fn remaining_until(deadline: std::time::Instant) -> anyhow::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("guest did not become ready before --timeout-seconds expired");
+    }
+    Ok(remaining)
+}
+
+fn serial_log_path(name: &str) -> std::path::PathBuf {
+    let safe_name: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "rux-guest-{safe_name}-{}-{timestamp}.serial.log",
+        std::process::id()
+    ))
 }
 
 fn doctor() -> anyhow::Result<()> {
@@ -124,7 +405,7 @@ fn doctor() -> anyhow::Result<()> {
             checks.push(DoctorCheck::new(
                 "virtualization-platform",
                 CapabilityStatus::RequiresElevation,
-                "vmcompute.dll is present, but Windows feature activation and hypervisor state require elevated confirmation",
+                "WHP/HCS client DLLs may be present, but firmware virtualization, optional feature state, and actual VM creation are not established by this probe",
             ));
         }
         Err(error) => checks.push(DoctorCheck::new(
@@ -236,6 +517,51 @@ fn kernel(command: KernelCommands) -> anyhow::Result<()> {
             println!("path={}", path.display());
             println!("sha256={checksum}");
         }
+        KernelCommands::BuildUbuntuInitrd {
+            rootfs,
+            sha256,
+            output,
+        } => {
+            let cache = rux_kernel::BootArtifactCache::open_default()?;
+            if let Some(hit) = cache.lookup(&sha256, rux_kernel::INITRAMFS_BUILDER_VERSION)? {
+                if output.exists() {
+                    anyhow::bail!(
+                        "output path {} already exists; refusing to overwrite",
+                        output.display()
+                    );
+                }
+                std::fs::copy(&hit.path, &output)?;
+                println!(
+                    "cache_hit=true estimated_build_ms_saved={}",
+                    hit.build_duration_ms
+                );
+                println!(
+                    "Restored cached initramfs to {} (source SHA-256: {})",
+                    output.display(),
+                    hit.rootfs_sha256
+                );
+                return Ok(());
+            }
+            let started = std::time::Instant::now();
+            let info = rux_kernel::build_ubuntu_initramfs(&rootfs, &sha256, &output)?;
+            let build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Err(error) = cache.store(
+                &info.sha256,
+                rux_kernel::INITRAMFS_BUILDER_VERSION,
+                &output,
+                build_ms,
+            ) {
+                eprintln!("warning: could not store initramfs in cache: {error}");
+            }
+            println!("cache_hit=false build_duration_ms={build_ms}");
+            println!(
+                "Ubuntu {} initramfs built at {} (source SHA-256: {})",
+                info.version,
+                output.display(),
+                info.sha256
+            );
+            println!("Checksum validation does not establish artifact provenance.");
+        }
     }
     Ok(())
 }
@@ -245,11 +571,91 @@ fn api(command: ApiCommands) -> anyhow::Result<()> {
         ApiCommands::Info => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&rux_api::runtime_health(
+                serde_json::to_string_pretty(&rux_api::integration_contract(
                     rux_api::HealthStatus::Degraded,
                 ))?
             );
         }
     }
+    Ok(())
+}
+
+fn cache(command: CacheCommands) -> anyhow::Result<()> {
+    let cache = rux_kernel::BootArtifactCache::open_default()?;
+    match command {
+        CacheCommands::Status => {
+            let status = cache.status()?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        CacheCommands::Stats => {
+            let status = cache.status()?;
+            println!("{}", serde_json::to_string_pretty(&status.stats)?);
+        }
+        CacheCommands::Clear => {
+            let removed = cache.clear()?;
+            println!("removed_entries={removed}");
+            println!("cache_dir={}", cache.root().display());
+        }
+        CacheCommands::Verify => {
+            let report = cache.verify()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        CacheCommands::Clean { max_mb } => {
+            let limit_mb = match max_mb {
+                Some(value) => value,
+                None => rux_config::RuxConfig::load()?.0.runtime.cache_max_mb,
+            };
+            let max_bytes = limit_mb.saturating_mul(1024 * 1024);
+            let evicted = cache.clean(max_bytes)?;
+            println!("evicted_entries={evicted}");
+            println!("max_mb={limit_mb}");
+        }
+    }
+    Ok(())
+}
+
+fn explorer(command: ExplorerCommands) -> anyhow::Result<()> {
+    match command {
+        ExplorerCommands::Install => {
+            let exe = std::env::current_exe()?;
+            rux_platform_windows::install_explorer_menu(&exe)?;
+            println!("installed=true");
+            println!("executable={}", exe.display());
+            println!("scope=HKCU (no administrator privileges required)");
+        }
+        ExplorerCommands::Uninstall => {
+            rux_platform_windows::uninstall_explorer_menu()?;
+            println!("installed=false");
+        }
+        ExplorerCommands::Status => {
+            let status = rux_platform_windows::explorer_menu_status()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "folder_entry_registered": status.folder_entry_registered,
+                    "background_entry_registered": status.background_entry_registered,
+                    "command": status.command,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn translate_path(input: &str) -> anyhow::Result<()> {
+    let mapped = rux_core::MappedPath::from_windows(input)?;
+    println!("{}", mapped.linux);
+    Ok(())
+}
+
+fn list_environments() -> anyhow::Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "active_guests": [],
+            "note": "Rux currently uses one-shot HCS guest sessions (no detached background daemon).",
+            "catalog": rux_distro::catalog(),
+        }))?
+    );
     Ok(())
 }

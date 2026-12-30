@@ -1,3 +1,12 @@
+mod cache;
+mod initramfs;
+
+pub use cache::{
+    BootArtifactCache, CacheError, CacheStats, CacheStatus, CacheVerifyReport, CachedArtifact,
+    INITRAMFS_BUILDER_VERSION,
+};
+pub use initramfs::{build_ubuntu_initramfs, InitramfsError, UbuntuRootfsInfo};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
