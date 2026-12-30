@@ -62,7 +62,18 @@ fn boots_ubuntu_and_executes_real_guest_commands() {
             "--timeout-seconds",
             "300",
             "--command",
-            "cat /etc/os-release; uname -a; id; pwd; ls -lah /; bash --version",
+            "echo PID1=$(cat /proc/1/comm); \
+             cat /etc/os-release; uname -a; id; free -h; \
+             echo CGROUP_CONTROLLERS=$(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || echo unavailable); \
+             mkdir -p /tmp/rux-fs-test && echo ok > /tmp/rux-fs-test/a && \
+             ln -s /tmp/rux-fs-test/a /tmp/rux-fs-test/sym && \
+             ln /tmp/rux-fs-test/a /tmp/rux-fs-test/hard && \
+             test \"$(cat /tmp/rux-fs-test/sym)\" = ok && \
+             test \"$(cat /tmp/rux-fs-test/hard)\" = ok && \
+             rm -rf /tmp/rux-fs-test && echo FS_OK=1; \
+             sh -c 'sleep 0.1 & wait $!; exit 7'; echo SUBEXIT=$?; \
+             echo NET_LO=$(test -d /sys/class/net/lo && echo present || echo missing); \
+             bash --version",
         ])
         .output()
         .expect("launch HCS guest");
@@ -72,8 +83,11 @@ fn boots_ubuntu_and_executes_real_guest_commands() {
         guest.status.success(),
         "HCS guest command failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    assert!(stdout.contains("PID1=systemd"), "guest output:\n{stdout}");
     assert!(stdout.contains("ID=ubuntu"), "guest output:\n{stdout}");
     assert!(stdout.contains("Linux"), "guest output:\n{stdout}");
+    assert!(stdout.contains("FS_OK=1"), "guest output:\n{stdout}");
+    assert!(stdout.contains("SUBEXIT=7"), "guest output:\n{stdout}");
     assert!(stdout.contains("GNU bash"), "guest output:\n{stdout}");
     assert!(stdout.contains("uid=0"), "guest output:\n{stdout}");
 }
