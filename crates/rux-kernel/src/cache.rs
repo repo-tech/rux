@@ -53,6 +53,13 @@ pub struct CacheStatus {
     pub stats: CacheStats,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheVerifyReport {
+    pub valid: usize,
+    pub missing: usize,
+    pub corrupted: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CacheManifest {
     entries: BTreeMap<String, CachedArtifact>,
@@ -218,6 +225,68 @@ impl BootArtifactCache {
         Ok(removed)
     }
 
+    /// Verifies every cached artifact against its recorded SHA-256 checksum.
+    pub fn verify(&self) -> Result<CacheVerifyReport, CacheError> {
+        let manifest = self.load_manifest()?;
+        let mut report = CacheVerifyReport::default();
+        for entry in manifest.entries.values() {
+            if !entry.path.is_file() {
+                report.missing += 1;
+                continue;
+            }
+            match sha256_file(&entry.path) {
+                Ok(actual) if actual.eq_ignore_ascii_case(&entry.initramfs_sha256) => {
+                    report.valid += 1;
+                }
+                Ok(_) | Err(_) => {
+                    report.corrupted += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Evicts oldest cached entries until total cache size is at or below `max_bytes`.
+    pub fn clean(&self, max_bytes: u64) -> Result<usize, CacheError> {
+        let mut manifest = self.load_manifest()?;
+        let mut total_bytes: u64 = manifest
+            .entries
+            .values()
+            .map(|entry| entry.size_bytes)
+            .sum();
+        if total_bytes <= max_bytes {
+            return Ok(0);
+        }
+        let mut order: Vec<(String, u64, u64, PathBuf)> = manifest
+            .entries
+            .iter()
+            .map(|(key, entry)| {
+                (
+                    key.clone(),
+                    entry.created_at_epoch_s,
+                    entry.size_bytes,
+                    entry.path.clone(),
+                )
+            })
+            .collect();
+        order.sort_by_key(|item| item.1);
+
+        let mut evicted = 0usize;
+        for (key, _, size_bytes, path) in order {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if path.exists() {
+                let _ = fs::remove_file(&path);
+            }
+            manifest.entries.remove(&key);
+            total_bytes = total_bytes.saturating_sub(size_bytes);
+            evicted += 1;
+        }
+        self.save_manifest(&manifest)?;
+        Ok(evicted)
+    }
+
     fn load_manifest(&self) -> Result<CacheManifest, CacheError> {
         let path = self.root.join(MANIFEST_FILE);
         if !path.is_file() {
@@ -348,6 +417,34 @@ mod tests {
 
         let _ = cache.clear();
         let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verify_and_clean_enforce_integrity_and_budget() {
+        let dir = temp_dir("verify-clean");
+        let source_a = temp_dir("source-a.cpio.gz");
+        let source_b = temp_dir("source-b.cpio.gz");
+        fs::write(&source_a, vec![b'a'; 1024]).unwrap();
+        fs::write(&source_b, vec![b'b'; 1024]).unwrap();
+
+        let cache = BootArtifactCache::new(&dir);
+        cache.store("aaa", "v1", &source_a, 10).unwrap();
+        cache.store("bbb", "v1", &source_b, 20).unwrap();
+
+        let report = cache.verify().unwrap();
+        assert_eq!(report.valid, 2);
+        assert_eq!(report.missing, 0);
+        assert_eq!(report.corrupted, 0);
+
+        // Budget allows only one 1024-byte entry.
+        let evicted = cache.clean(1024).unwrap();
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.status().unwrap().entry_count, 1);
+
+        let _ = cache.clear();
+        let _ = fs::remove_file(source_a);
+        let _ = fs::remove_file(source_b);
         let _ = fs::remove_dir_all(dir);
     }
 }

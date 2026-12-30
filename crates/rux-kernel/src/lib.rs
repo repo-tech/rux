@@ -2,7 +2,7 @@ mod cache;
 mod initramfs;
 
 pub use cache::{
-    BootArtifactCache, CacheError, CacheStats, CacheStatus, CachedArtifact,
+    BootArtifactCache, CacheError, CacheStats, CacheStatus, CacheVerifyReport, CachedArtifact,
     INITRAMFS_BUILDER_VERSION,
 };
 pub use initramfs::{build_ubuntu_initramfs, InitramfsError, UbuntuRootfsInfo};

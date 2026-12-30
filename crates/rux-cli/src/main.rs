@@ -152,6 +152,14 @@ enum CacheCommands {
     Stats,
     /// Delete cached initramfs artifacts and reset cache counters.
     Clear,
+    /// Verify SHA-256 integrity of every cached artifact.
+    Verify,
+    /// Evict oldest cached artifacts until total size fits within budget.
+    Clean {
+        /// Optional maximum cache size in MiB (defaults to runtime.cache_max_mb).
+        #[arg(long)]
+        max_mb: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -563,7 +571,7 @@ fn api(command: ApiCommands) -> anyhow::Result<()> {
         ApiCommands::Info => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&rux_api::runtime_health(
+                serde_json::to_string_pretty(&rux_api::integration_contract(
                     rux_api::HealthStatus::Degraded,
                 ))?
             );
@@ -587,6 +595,20 @@ fn cache(command: CacheCommands) -> anyhow::Result<()> {
             let removed = cache.clear()?;
             println!("removed_entries={removed}");
             println!("cache_dir={}", cache.root().display());
+        }
+        CacheCommands::Verify => {
+            let report = cache.verify()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        CacheCommands::Clean { max_mb } => {
+            let limit_mb = match max_mb {
+                Some(value) => value,
+                None => rux_config::RuxConfig::load()?.0.runtime.cache_max_mb,
+            };
+            let max_bytes = limit_mb.saturating_mul(1024 * 1024);
+            let evicted = cache.clean(max_bytes)?;
+            println!("evicted_entries={evicted}");
+            println!("max_mb={limit_mb}");
         }
     }
     Ok(())
