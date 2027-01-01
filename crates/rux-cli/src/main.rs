@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use rux_core::{CapabilityStatus, DoctorCheck, Platform};
 use rux_hypervisor::{
     HypervisorBackend, VmConfig, DEFAULT_GUEST_CPUS, DEFAULT_GUEST_MEMORY_MB,
@@ -100,6 +100,9 @@ enum GuestCommands {
         /// Initramfs containing a Linux guest and the Rux serial-ready marker.
         #[arg(long)]
         initrd: std::path::PathBuf,
+        /// Optional preformatted ext4 VHDX, mounted at /mnt/rux-data in Linux.
+        #[arg(long)]
+        data_disk: Option<std::path::PathBuf>,
         /// Unique HCS VM name.
         #[arg(long)]
         name: String,
@@ -175,7 +178,32 @@ enum KernelCommands {
         /// New initramfs output path (must not already exist).
         #[arg(long)]
         output: std::path::PathBuf,
+        /// Contents profile. Low-memory omits docs, rebuildable apt caches, and udev hardware data.
+        #[arg(long, value_enum, default_value = "standard")]
+        profile: InitramfsProfileArg,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum InitramfsProfileArg {
+    Standard,
+    LowMemory,
+}
+
+impl InitramfsProfileArg {
+    fn cache_suffix(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::LowMemory => "low-memory",
+        }
+    }
+
+    fn builder_profile(self) -> rux_kernel::InitramfsProfile {
+        match self {
+            Self::Standard => rux_kernel::InitramfsProfile::Standard,
+            Self::LowMemory => rux_kernel::InitramfsProfile::LowMemory,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -254,6 +282,7 @@ fn guest(command: GuestCommands) -> anyhow::Result<()> {
         GuestCommands::Run {
             kernel,
             initrd,
+            data_disk,
             name,
             command,
             interactive,
@@ -265,6 +294,7 @@ fn guest(command: GuestCommands) -> anyhow::Result<()> {
         } => run_guest(GuestRunOptions {
             kernel,
             initrd,
+            data_disk,
             name,
             command,
             interactive,
@@ -294,6 +324,7 @@ fn guest(command: GuestCommands) -> anyhow::Result<()> {
 struct GuestRunOptions {
     kernel: std::path::PathBuf,
     initrd: std::path::PathBuf,
+    data_disk: Option<std::path::PathBuf>,
     name: String,
     command: Option<String>,
     interactive: bool,
@@ -308,6 +339,7 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
     let GuestRunOptions {
         kernel,
         initrd,
+        data_disk,
         name,
         command,
         interactive,
@@ -342,6 +374,7 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
         cpus,
         memory_mb,
         boot_disk_path: None,
+        data_disk_path: data_disk.clone(),
         kernel_path: Some(kernel.clone()),
         initrd_path: Some(initrd.clone()),
         kernel_cmdline: None,
@@ -384,6 +417,7 @@ fn run_guest(options: GuestRunOptions) -> anyhow::Result<()> {
                         control_pipe: ctl_pipe.clone(),
                         kernel_path: kernel.clone(),
                         initrd_path: initrd.clone(),
+                        data_disk_path: data_disk.clone(),
                         cpus,
                         memory_mb,
                         state: rux_hypervisor::VmState::Running,
@@ -629,9 +663,15 @@ fn kernel(command: KernelCommands) -> anyhow::Result<()> {
             rootfs,
             sha256,
             output,
+            profile,
         } => {
+            let builder_version = format!(
+                "{}-{}",
+                rux_kernel::INITRAMFS_BUILDER_VERSION,
+                profile.cache_suffix()
+            );
             let cache = rux_kernel::BootArtifactCache::open_default()?;
-            if let Some(hit) = cache.lookup(&sha256, rux_kernel::INITRAMFS_BUILDER_VERSION)? {
+            if let Some(hit) = cache.lookup(&sha256, &builder_version)? {
                 if output.exists() {
                     anyhow::bail!(
                         "output path {} already exists; refusing to overwrite",
@@ -639,39 +679,63 @@ fn kernel(command: KernelCommands) -> anyhow::Result<()> {
                     );
                 }
                 std::fs::copy(&hit.path, &output)?;
+                let artifact = rux_kernel::inspect_initramfs(&output)?;
+                if !artifact.sha256.eq_ignore_ascii_case(&hit.initramfs_sha256) {
+                    let cleanup = match std::fs::remove_file(&output) {
+                        Ok(()) => "copied output removed".to_owned(),
+                        Err(error) => format!("could not remove copied output: {error}"),
+                    };
+                    anyhow::bail!(
+                        "cached initramfs copy checksum mismatch: expected {}, got {}; {cleanup}",
+                        hit.initramfs_sha256,
+                        artifact.sha256
+                    );
+                }
                 println!(
                     "cache_hit=true estimated_build_ms_saved={}",
                     hit.build_duration_ms
                 );
+                println!("profile={}", profile.cache_suffix());
                 println!(
                     "Restored cached initramfs to {} (source SHA-256: {})",
                     output.display(),
                     hit.rootfs_sha256
                 );
+                print_initramfs_artifact_info(&artifact);
                 return Ok(());
             }
             let started = std::time::Instant::now();
-            let info = rux_kernel::build_ubuntu_initramfs(&rootfs, &sha256, &output)?;
-            let build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if let Err(error) = cache.store(
-                &info.sha256,
-                rux_kernel::INITRAMFS_BUILDER_VERSION,
+            let info = rux_kernel::build_ubuntu_initramfs_with_profile(
+                &rootfs,
+                &sha256,
                 &output,
-                build_ms,
-            ) {
+                profile.builder_profile(),
+            )?;
+            let build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let artifact = rux_kernel::inspect_initramfs(&output)?;
+            if let Err(error) = cache.store(&info.sha256, &builder_version, &output, build_ms) {
                 eprintln!("warning: could not store initramfs in cache: {error}");
             }
             println!("cache_hit=false build_duration_ms={build_ms}");
+            println!("profile={}", profile.cache_suffix());
             println!(
-                "Ubuntu {} initramfs built at {} (source SHA-256: {})",
+                "Ubuntu {} initramfs profile={} built at {} (source SHA-256: {})",
                 info.version,
+                profile.cache_suffix(),
                 output.display(),
                 info.sha256
             );
+            print_initramfs_artifact_info(&artifact);
             println!("Checksum validation does not establish artifact provenance.");
         }
     }
     Ok(())
+}
+
+fn print_initramfs_artifact_info(info: &rux_kernel::InitramfsArtifactInfo) {
+    println!("initramfs_sha256={}", info.sha256);
+    println!("compressed_size_bytes={}", info.compressed_size_bytes);
+    println!("uncompressed_size_bytes={}", info.uncompressed_size_bytes);
 }
 
 fn api(command: ApiCommands) -> anyhow::Result<()> {
@@ -849,10 +913,17 @@ fn guest_restart(name: &str, timeout_seconds: u64) -> anyhow::Result<()> {
     let record = registry
         .load(name)?
         .ok_or_else(|| anyhow::anyhow!("no registered guest named '{name}' found"))?;
-    let _ = guest_stop(name, timeout_seconds);
-    run_guest(GuestRunOptions {
+    guest_stop(name, timeout_seconds).map_err(|error| {
+        anyhow::anyhow!("could not stop guest '{name}' before restart: {error}")
+    })?;
+    run_guest(restart_options(record, timeout_seconds))
+}
+
+fn restart_options(record: rux_hypervisor::GuestRecord, timeout_seconds: u64) -> GuestRunOptions {
+    GuestRunOptions {
         kernel: record.kernel_path,
         initrd: record.initrd_path,
+        data_disk: record.data_disk_path,
         name: record.name,
         command: None,
         interactive: false,
@@ -861,7 +932,7 @@ fn guest_restart(name: &str, timeout_seconds: u64) -> anyhow::Result<()> {
         memory_mb: record.memory_mb,
         timeout_seconds: DEFAULT_STARTUP_TIMEOUT_SECONDS,
         shutdown_timeout_seconds: timeout_seconds,
-    })
+    }
 }
 
 fn serve_guest_control(
@@ -975,5 +1046,37 @@ fn send_guest_control(
     {
         let _ = (pipe_path, request);
         anyhow::bail!("persistent HCS guest control requires Windows")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_options_preserve_attached_data_disk_configuration() {
+        let record = rux_hypervisor::GuestRecord {
+            name: "ubuntu-dev".to_owned(),
+            pid: 42,
+            control_pipe: rux_hypervisor::control_pipe_path("ubuntu-dev"),
+            kernel_path: std::path::PathBuf::from("vmlinuz"),
+            initrd_path: std::path::PathBuf::from("initrd.cpio.gz"),
+            data_disk_path: Some(std::path::PathBuf::from("rootfs.vhdx")),
+            cpus: 1,
+            memory_mb: 512,
+            state: rux_hypervisor::VmState::Running,
+            started_at_epoch_s: 1,
+            shutdown_mode: None,
+            idle_shutdown_seconds: 300,
+        };
+
+        let options = restart_options(record, 20);
+        assert_eq!(
+            options.data_disk,
+            Some(std::path::PathBuf::from("rootfs.vhdx"))
+        );
+        assert_eq!(options.kernel, std::path::PathBuf::from("vmlinuz"));
+        assert_eq!(options.initrd, std::path::PathBuf::from("initrd.cpio.gz"));
+        assert_eq!(options.shutdown_timeout_seconds, 20);
     }
 }

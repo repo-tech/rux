@@ -23,6 +23,9 @@ pub struct VmConfig {
     pub memory_mb: u32,
     #[serde(default)]
     pub boot_disk_path: Option<PathBuf>,
+    /// Optional preformatted ext4 data `.vhdx` attached to Linux direct boot.
+    #[serde(default)]
+    pub data_disk_path: Option<PathBuf>,
     #[serde(default)]
     pub kernel_path: Option<PathBuf>,
     #[serde(default)]
@@ -88,6 +91,16 @@ impl VmConfig {
             return Err(LifecycleError::InvalidConfiguration(
                 "select either Linux direct boot or a VHDX boot disk, not both".to_string(),
             ));
+        }
+        if let Some(data_disk) = &self.data_disk_path {
+            if !data_disk
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"))
+            {
+                return Err(LifecycleError::InvalidConfiguration(
+                    "persistent data disk must use the .vhdx format".to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -315,6 +328,7 @@ mod tests {
             cpus: 2,
             memory_mb: 2048,
             boot_disk_path: None,
+            data_disk_path: None,
             kernel_path: None,
             initrd_path: None,
             kernel_cmdline: None,

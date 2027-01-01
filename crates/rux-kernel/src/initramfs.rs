@@ -14,6 +14,7 @@ const MAX_ENTRIES: usize = 200_000;
 const MAX_PATH_SIZE: usize = 65_535;
 const MAX_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CPIO_FILE_SIZE: u64 = u32::MAX as u64;
+const MAX_INITRAMFS_UNCOMPRESSED_SIZE: u64 = 512 * 1024 * 1024;
 
 const INIT_SCRIPT: &[u8] = br#"#!/bin/sh
 set -eux
@@ -61,6 +62,24 @@ mount -t devpts devpts /dev/pts || fail 'cannot mount devpts on validated /dev/p
 mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || fail 'cannot mount tmpfs on /run'
 if ! mount -t cgroup2 cgroup2 /sys/fs/cgroup; then
     printf 'RUX: cgroup2 mount unavailable; continuing to systemd\n' >/dev/console
+fi
+data_disk=
+for argument in $(cat /proc/cmdline); do
+    case "$argument" in
+        rux.data_disk=*) data_disk=${argument#rux.data_disk=} ;;
+    esac
+done
+if [ -n "$data_disk" ]; then
+    case "$data_disk" in
+        /dev/sd[a-z]) ;;
+        *) fail "unsupported data disk device: $data_disk" ;;
+    esac
+    if [ ! -b "$data_disk" ]; then
+        fail "configured data disk device is missing: $data_disk"
+    fi
+    ensure_dir /mnt/rux-data || fail 'cannot create data disk mountpoint'
+    mount -t ext4 -o noatime "$data_disk" /mnt/rux-data || fail 'cannot mount preformatted ext4 data disk'
+    printf 'RUX: mounted data disk %s at /mnt/rux-data\n' "$data_disk" >/dev/console
 fi
 exec /usr/lib/systemd/systemd
 "#;
@@ -124,6 +143,55 @@ pub struct UbuntuRootfsInfo {
     pub sha256: String,
 }
 
+/// Measured metadata for a generated or cached initramfs artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitramfsArtifactInfo {
+    /// SHA-256 of the compressed artifact bytes.
+    pub sha256: String,
+    pub compressed_size_bytes: u64,
+    pub uncompressed_size_bytes: u64,
+}
+
+/// Contents policy for a generated Ubuntu initramfs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitramfsProfile {
+    /// Preserve the complete validated Ubuntu root filesystem.
+    Standard,
+    /// Omit documentation, rebuildable package caches, and udev hardware data.
+    LowMemory,
+}
+
+/// Verifies the gzip stream and measures an initramfs artifact from disk.
+pub fn inspect_initramfs(path: &Path) -> Result<InitramfsArtifactInfo, InitramfsError> {
+    let mut compressed = File::open(path)?;
+    let compressed_size_bytes = compressed.metadata()?.len();
+    let sha256 = checksum_file(&mut compressed)?;
+
+    let mut decoder = GzDecoder::new(File::open(path)?);
+    let mut buffer = [0u8; 64 * 1024];
+    let mut uncompressed_size_bytes = 0u64;
+    loop {
+        let count = decoder.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        uncompressed_size_bytes = uncompressed_size_bytes
+            .checked_add(count as u64)
+            .ok_or_else(|| InitramfsError::Archive("initramfs size overflow".to_owned()))?;
+        if uncompressed_size_bytes > MAX_INITRAMFS_UNCOMPRESSED_SIZE {
+            return Err(InitramfsError::Archive(format!(
+                "initramfs expands beyond the {MAX_INITRAMFS_UNCOMPRESSED_SIZE}-byte inspection limit"
+            )));
+        }
+    }
+
+    Ok(InitramfsArtifactInfo {
+        sha256,
+        compressed_size_bytes,
+        uncompressed_size_bytes,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct CpioMetadata {
     mode: u32,
@@ -152,6 +220,21 @@ pub fn build_ubuntu_initramfs(
     expected_sha256: &str,
     output_path: &Path,
 ) -> Result<UbuntuRootfsInfo, InitramfsError> {
+    build_ubuntu_initramfs_with_profile(
+        rootfs_tar_gz,
+        expected_sha256,
+        output_path,
+        InitramfsProfile::Standard,
+    )
+}
+
+/// Builds an Ubuntu initramfs using an explicit contents profile.
+pub fn build_ubuntu_initramfs_with_profile(
+    rootfs_tar_gz: &Path,
+    expected_sha256: &str,
+    output_path: &Path,
+    profile: InitramfsProfile,
+) -> Result<UbuntuRootfsInfo, InitramfsError> {
     if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(InitramfsError::Archive(
@@ -173,7 +256,7 @@ pub fn build_ubuntu_initramfs(
         .create_new(true)
         .open(output_path)?;
 
-    let version = build_archive(rootfs, output, output_path)?;
+    let version = build_archive(rootfs, output, output_path, profile)?;
     Ok(UbuntuRootfsInfo {
         version,
         sha256: actual_sha256,
@@ -199,8 +282,13 @@ fn checksum_file(file: &mut File) -> Result<String, InitramfsError> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn build_archive(rootfs: File, output: File, output_path: &Path) -> Result<String, InitramfsError> {
-    match build_archive_contents(rootfs, output) {
+fn build_archive(
+    rootfs: File,
+    output: File,
+    output_path: &Path,
+    profile: InitramfsProfile,
+) -> Result<String, InitramfsError> {
+    match build_archive_contents(rootfs, output, profile) {
         Ok(version) => Ok(version),
         Err(error) => match fs::remove_file(output_path) {
             Ok(()) => Err(error),
@@ -212,10 +300,15 @@ fn build_archive(rootfs: File, output: File, output_path: &Path) -> Result<Strin
     }
 }
 
-fn build_archive_contents(rootfs: File, output: File) -> Result<String, InitramfsError> {
+fn build_archive_contents(
+    rootfs: File,
+    output: File,
+    profile: InitramfsProfile,
+) -> Result<String, InitramfsError> {
     let mut archive = Archive::new(GzDecoder::new(rootfs));
     let mut cpio = GzEncoder::new(output, Compression::default());
     let mut paths = HashSet::new();
+    let mut seen_paths = HashSet::new();
     let mut archive_entries = Vec::new();
     let mut os_release = None;
     let mut inode = 1u32;
@@ -236,6 +329,7 @@ fn build_archive_contents(rootfs: File, output: File) -> Result<String, Initramf
         let Some(path) = normalize_archive_path(&raw_path)? else {
             continue;
         };
+        let entry_type = entry.header().entry_type();
         total_path_size = total_path_size
             .checked_add(path.len())
             .ok_or_else(|| InitramfsError::Archive("root filesystem path size overflow".into()))?;
@@ -247,13 +341,20 @@ fn build_archive_contents(rootfs: File, output: File) -> Result<String, Initramf
         if path == "init" || matches!(path.as_str(), "dev/console" | "dev/null" | "dev/tty") {
             continue;
         }
-        if !paths.insert(path.clone()) {
+        if !seen_paths.insert(path.clone()) {
             return Err(InitramfsError::Archive(format!(
                 "duplicate root filesystem path: {path}"
             )));
         }
+        if should_prune_path(&path, entry_type.is_dir(), profile) {
+            if entry_type.is_file() {
+                let size = entry.size();
+                discard_limited(&mut entry, size, &mut total_size)?;
+            }
+            continue;
+        }
+        paths.insert(path.clone());
 
-        let entry_type = entry.header().entry_type();
         let mut data = Vec::new();
         let (file_type, rdev_major, rdev_minor, hard_link) = if entry_type.is_file() {
             let size = entry.size();
@@ -578,6 +679,38 @@ fn build_archive_contents(rootfs: File, output: File) -> Result<String, Initramf
     Ok(version)
 }
 
+fn should_prune_path(path: &str, is_directory: bool, profile: InitramfsProfile) -> bool {
+    if profile == InitramfsProfile::Standard {
+        return false;
+    }
+
+    // Keep each top-level directory so packages can recreate its contents.
+    const PRUNED_TREES: &[&str] = &[
+        "usr/share/doc",
+        "usr/share/man",
+        "usr/share/info",
+        "usr/lib/udev/hwdb.d",
+        "var/cache/apt/archives",
+    ];
+    if PRUNED_TREES.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|remainder| remainder.starts_with('/'))
+    }) {
+        return true;
+    }
+    if !is_directory
+        && matches!(
+            path,
+            "usr/lib/udev/hwdb.bin"
+                | "var/cache/apt/pkgcache.bin"
+                | "var/cache/apt/srcpkgcache.bin"
+        )
+    {
+        return true;
+    }
+    false
+}
+
 fn validate_ubuntu_rootfs(
     paths: &HashSet<String>,
     os_release: Option<&[u8]>,
@@ -844,6 +977,35 @@ fn read_limited(
     data.reserve(capacity);
     reader.take(expected_size + 1).read_to_end(data)?;
     if data.len() as u64 != expected_size {
+        return Err(InitramfsError::Archive(
+            "archive entry size does not match its header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn discard_limited(
+    reader: &mut impl Read,
+    expected_size: u64,
+    total_size: &mut u64,
+) -> Result<(), InitramfsError> {
+    if expected_size > MAX_CPIO_FILE_SIZE {
+        return Err(InitramfsError::Archive(
+            "root filesystem file exceeds the newc format size limit".to_owned(),
+        ));
+    }
+    *total_size = total_size
+        .checked_add(expected_size)
+        .ok_or_else(|| InitramfsError::Archive("root filesystem size overflow".into()))?;
+    if *total_size > MAX_FILE_SIZE {
+        return Err(InitramfsError::Archive(format!(
+            "root filesystem exceeds the {MAX_FILE_SIZE}-byte extraction limit"
+        )));
+    }
+
+    let mut limited = reader.take(expected_size + 1);
+    let actual_size = io::copy(&mut limited, &mut io::sink())?;
+    if actual_size != expected_size {
         return Err(InitramfsError::Archive(
             "archive entry size does not match its header".to_owned(),
         ));
@@ -1141,6 +1303,63 @@ mod tests {
     }
 
     #[test]
+    fn init_script_mounts_only_an_explicit_preformatted_ext4_data_disk() {
+        let script = std::str::from_utf8(INIT_SCRIPT).expect("init script utf-8");
+        let parse_cmdline = script.find("for argument in $(cat /proc/cmdline)").unwrap();
+        let validate_device = script.find("case \"$data_disk\" in").unwrap();
+        let mount_disk = script
+            .find("mount -t ext4 -o noatime \"$data_disk\" /mnt/rux-data")
+            .unwrap();
+        let start_systemd = script.find("exec /usr/lib/systemd/systemd").unwrap();
+
+        assert!(parse_cmdline < validate_device);
+        assert!(validate_device < mount_disk);
+        assert!(mount_disk < start_systemd);
+        assert!(script.contains("rux.data_disk=*) data_disk=${argument#rux.data_disk=}"));
+        assert!(script.contains("/dev/sd[a-z]"));
+        assert!(script.contains("configured data disk device is missing"));
+        assert!(script.contains("cannot mount preformatted ext4 data disk"));
+        assert!(!script.contains("mkfs."));
+    }
+
+    #[test]
+    fn low_memory_profile_prunes_only_documentation_caches_and_udev_database() {
+        for path in [
+            "usr/share/doc/bash/changelog.gz",
+            "usr/share/man/man1/bash.1.gz",
+            "usr/share/info/bash.info.gz",
+            "usr/lib/udev/hwdb.d/20-pci-vendor-model.hwdb",
+            "var/cache/apt/archives/package.deb",
+            "usr/lib/udev/hwdb.bin",
+            "var/cache/apt/pkgcache.bin",
+            "var/cache/apt/srcpkgcache.bin",
+        ] {
+            assert!(should_prune_path(path, false, InitramfsProfile::LowMemory));
+            assert!(!should_prune_path(path, false, InitramfsProfile::Standard));
+        }
+
+        for path in [
+            "usr/lib/systemd/systemd",
+            "usr/bin/bash",
+            "usr/bin/apt-get",
+            "usr/bin/dpkg",
+            "usr/bin/gpgv",
+            "usr/bin/grep",
+            "usr/bin/mount",
+            "etc/os-release",
+            "var/lib/dpkg/status",
+        ] {
+            assert!(!should_prune_path(path, false, InitramfsProfile::LowMemory));
+        }
+
+        assert!(!should_prune_path(
+            "usr/share/doc",
+            true,
+            InitramfsProfile::LowMemory
+        ));
+    }
+
+    #[test]
     fn init_script_reports_directory_and_mount_failures_without_ignoring_them() {
         let script = std::str::from_utf8(INIT_SCRIPT).expect("init script utf-8");
         assert!(script.contains("RUX: mkdir failed for %s"));
@@ -1222,6 +1441,114 @@ mod tests {
         ));
         fs::remove_file(rootfs_path).expect("remove rootfs fixture");
         fs::remove_file(initramfs_path).expect("remove initramfs fixture");
+    }
+
+    #[test]
+    fn low_memory_profile_keeps_boot_runtime_and_omits_pruned_payload() {
+        let rootfs_path = temp_path("low-memory-rootfs.tar.gz");
+        let initramfs_path = temp_path("low-memory-initramfs.cpio.gz");
+        let repeated_initramfs_path = temp_path("low-memory-repeat.cpio.gz");
+        let standard_initramfs_path = temp_path("standard-profile.cpio.gz");
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = Builder::new(encoder);
+        append_ubuntu_fixture(&mut builder);
+        for path in [
+            "usr/share/doc/bash/changelog.gz",
+            "usr/share/man/man1/bash.1.gz",
+            "usr/share/info/bash.info.gz",
+            "usr/lib/udev/hwdb.d/20-pci-vendor-model.hwdb",
+            "var/cache/apt/archives/package.deb",
+            "usr/lib/udev/hwdb.bin",
+            "var/cache/apt/pkgcache.bin",
+            "var/cache/apt/srcpkgcache.bin",
+        ] {
+            append_file(&mut builder, path, b"optional payload");
+        }
+        builder.finish().expect("finish tar");
+        let bytes = builder
+            .into_inner()
+            .expect("tar encoder")
+            .finish()
+            .expect("gzip rootfs");
+        fs::write(&rootfs_path, bytes).expect("write rootfs fixture");
+
+        let rootfs_checksum = checksum(&rootfs_path).expect("rootfs checksum");
+        build_ubuntu_initramfs_with_profile(
+            &rootfs_path,
+            &rootfs_checksum,
+            &initramfs_path,
+            InitramfsProfile::LowMemory,
+        )
+        .expect("build low-memory Ubuntu initramfs");
+        let artifact = inspect_initramfs(&initramfs_path).expect("inspect generated initramfs");
+        assert_eq!(
+            artifact.compressed_size_bytes,
+            fs::metadata(&initramfs_path)
+                .expect("initramfs metadata")
+                .len()
+        );
+        assert_eq!(
+            artifact.sha256,
+            checksum(&initramfs_path).expect("initramfs checksum")
+        );
+        assert!(artifact.uncompressed_size_bytes > 0);
+
+        build_ubuntu_initramfs_with_profile(
+            &rootfs_path,
+            &rootfs_checksum,
+            &repeated_initramfs_path,
+            InitramfsProfile::LowMemory,
+        )
+        .expect("repeat low-memory build");
+        let repeated_artifact =
+            inspect_initramfs(&repeated_initramfs_path).expect("inspect repeated build");
+        assert_eq!(artifact.sha256, repeated_artifact.sha256);
+
+        build_ubuntu_initramfs(&rootfs_path, &rootfs_checksum, &standard_initramfs_path)
+            .expect("build standard profile");
+        let standard_artifact =
+            inspect_initramfs(&standard_initramfs_path).expect("inspect standard profile");
+        assert_ne!(artifact.sha256, standard_artifact.sha256);
+        assert!(artifact.uncompressed_size_bytes < standard_artifact.uncompressed_size_bytes);
+
+        let entries = cpio_entries(&fs::read(&initramfs_path).expect("read initramfs"));
+        for path in [
+            "usr/lib/systemd/systemd",
+            "usr/bin/bash",
+            "usr/bin/apt-get",
+            "usr/bin/dpkg",
+            "usr/bin/gpgv",
+            "usr/bin/grep",
+            "usr/bin/mount",
+        ] {
+            assert!(
+                entries.iter().any(|(name, ..)| name == path),
+                "missing {path}"
+            );
+        }
+        for path in [
+            "usr/share/doc/bash/changelog.gz",
+            "usr/share/man/man1/bash.1.gz",
+            "usr/share/info/bash.info.gz",
+            "usr/lib/udev/hwdb.d/20-pci-vendor-model.hwdb",
+            "var/cache/apt/archives/package.deb",
+            "usr/lib/udev/hwdb.bin",
+            "var/cache/apt/pkgcache.bin",
+            "var/cache/apt/srcpkgcache.bin",
+        ] {
+            assert!(
+                !entries.iter().any(|(name, ..)| name == path),
+                "kept {path}"
+            );
+        }
+        assert!(entries.iter().any(|(name, _, mode, ..)| {
+            name == "init" && mode & 0o170000 == 0o100000 && mode & 0o777 == 0o755
+        }));
+
+        fs::remove_file(rootfs_path).expect("remove rootfs fixture");
+        fs::remove_file(initramfs_path).expect("remove initramfs fixture");
+        fs::remove_file(repeated_initramfs_path).expect("remove repeated initramfs fixture");
+        fs::remove_file(standard_initramfs_path).expect("remove standard initramfs fixture");
     }
 
     #[test]
