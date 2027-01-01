@@ -15,7 +15,7 @@ const STATS_FILE: &str = "stats.json";
 
 /// Current fingerprint for initramfs generation output compatibility.
 /// Bump this whenever the generated init script or systemd units change.
-pub const INITRAMFS_BUILDER_VERSION: &str = "rux-initramfs-v5";
+pub const INITRAMFS_BUILDER_VERSION: &str = "rux-initramfs-v6";
 
 #[derive(Debug, Error)]
 pub enum CacheError {

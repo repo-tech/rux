@@ -8,6 +8,169 @@ const MAX_CONSOLE_BUFFER: usize = 16 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_SERIAL_LINE_BYTES: usize = 3072;
 const MAX_ERROR_CONTEXT_BYTES: usize = 8192;
+#[cfg(windows)]
+static CONSOLE_INTERRUPT_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static CONSOLE_INTERRUPT_HANDLER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_console_interrupt(event: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+    if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+        CONSOLE_INTERRUPT_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        1
+    } else {
+        0
+    }
+}
+
+fn write_guest_interrupt(writer: &mut impl std::io::Write) -> io::Result<()> {
+    writer.write_all(&[0x03])?;
+    writer.flush()
+}
+
+#[cfg(windows)]
+fn cancel_synchronous_io_until_finished(worker: &std::thread::JoinHandle<()>) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::HANDLE, System::IO::CancelSynchronousIo};
+
+    retry_synchronous_io_cancellation(
+        || worker.is_finished(),
+        || {
+            // SAFETY: the JoinHandle owns a live handle to this process's worker thread.
+            if unsafe { CancelSynchronousIo(worker.as_raw_handle() as HANDLE) } != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error().raw_os_error().unwrap_or(1))
+            }
+        },
+    )
+    .map_err(io::Error::from_raw_os_error)
+}
+
+fn retry_synchronous_io_cancellation(
+    mut is_finished: impl FnMut() -> bool,
+    mut cancel: impl FnMut() -> Result<(), i32>,
+) -> Result<(), i32> {
+    while !is_finished() {
+        match cancel() {
+            Ok(()) => return Ok(()),
+            // ERROR_NOT_FOUND means the worker was between synchronous reads.
+            // Retry so it cannot start another blocking read after teardown.
+            Err(1168) => std::thread::yield_now(),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct CancelableWorker(Option<std::thread::JoinHandle<()>>);
+
+#[cfg(windows)]
+impl CancelableWorker {
+    fn new(worker: std::thread::JoinHandle<()>) -> Self {
+        Self(Some(worker))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    fn join(mut self) -> io::Result<()> {
+        self.join_inner()
+    }
+
+    fn cancel_and_join(mut self) -> io::Result<()> {
+        if let Some(worker) = &self.0 {
+            cancel_synchronous_io_until_finished(worker)?;
+        }
+        self.join_inner()
+    }
+
+    fn join_inner(&mut self) -> io::Result<()> {
+        self.0
+            .take()
+            .expect("worker handle is present until joined")
+            .join()
+            .map_err(|_| io::Error::other("console worker thread panicked"))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CancelableWorker {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let canceled = cancel_synchronous_io_until_finished(&worker).is_ok();
+            if canceled || worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ConsoleInterruptHandler {
+    registered: bool,
+}
+
+#[cfg(windows)]
+impl ConsoleInterruptHandler {
+    fn register() -> io::Result<Self> {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        CONSOLE_INTERRUPT_HANDLER_ACTIVE
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another interactive guest console already owns the process interrupt handler",
+                )
+            })?;
+        CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        if unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 1) } == 0 {
+            CONSOLE_INTERRUPT_HANDLER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { registered: true })
+    }
+
+    fn unregister(mut self) -> io::Result<()> {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        if unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.registered = false;
+        CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        CONSOLE_INTERRUPT_HANDLER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleInterruptHandler {
+    fn drop(&mut self) {
+        if self.registered {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+            if unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 0) } != 0 {
+                CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                CONSOLE_INTERRUPT_HANDLER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestCommandOutput {
@@ -90,11 +253,11 @@ impl HcsSerialListener {
             use std::{os::windows::io::AsRawHandle, sync::mpsc, thread};
             use windows_sys::Win32::{
                 Foundation::{GetLastError, HANDLE},
-                System::{Pipes::ConnectNamedPipe, IO::CancelSynchronousIo},
+                System::Pipes::ConnectNamedPipe,
             };
 
             let (sender, receiver) = mpsc::sync_channel(1);
-            let worker = thread::spawn(move || {
+            let worker = CancelableWorker::new(thread::spawn(move || {
                 let result = unsafe {
                     if ConnectNamedPipe(self.pipe.as_raw_handle() as HANDLE, std::ptr::null_mut())
                         != 0
@@ -106,48 +269,36 @@ impl HcsSerialListener {
                     }
                 };
                 let _ = sender.send((self.pipe, result));
-            });
+            }));
 
             match receiver.recv_timeout(timeout) {
-                Ok((pipe, Ok(()))) => Ok(HcsSerialConsole {
-                    pipe,
-                    capture: None,
-                    pending: Vec::new(),
-                    serial_tail: Vec::new(),
-                    serial_bytes_read: 0,
-                }),
-                Ok((_pipe, Err(error))) => Err(error),
+                Ok((pipe, result)) => {
+                    worker.join()?;
+                    result.map(|()| HcsSerialConsole {
+                        pipe,
+                        capture: None,
+                        pending: Vec::new(),
+                        serial_tail: Vec::new(),
+                        serial_bytes_read: 0,
+                    })
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let canceled =
-                        unsafe { CancelSynchronousIo(worker.as_raw_handle() as HANDLE) != 0 };
-                    if canceled {
-                        worker.join().map_err(|_| {
-                            io::Error::other("HCS serial pipe connection worker panicked")
-                        })?;
-                        return match receiver.recv() {
-                            Ok((pipe, Ok(()))) => Ok(HcsSerialConsole {
-                                pipe,
-                                capture: None,
-                                pending: Vec::new(),
-                                serial_tail: Vec::new(),
-                                serial_bytes_read: 0,
-                            }),
-                            Ok((_, Err(error))) if error.raw_os_error() == Some(995) => {
-                                Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    "guest did not connect to the HCS serial pipe before the deadline",
-                                ))
-                            }
-                            Ok((_, Err(error))) => Err(error),
-                            Err(_) => Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "HCS serial pipe connection worker stopped unexpectedly",
-                            )),
-                        };
-                    }
-
-                    let cancel_error = io::Error::last_os_error();
-                    match receiver.try_recv() {
+                    worker.cancel_and_join().map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "guest did not connect to the HCS serial pipe before the deadline; cancellation failed: {error}"
+                            ),
+                        )
+                    })?;
+                    match receiver.recv() {
+                        Ok((_, Err(error))) if error.raw_os_error() == Some(995) => {
+                            Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "guest did not connect to the HCS serial pipe before the deadline",
+                            ))
+                        }
+                        Ok((_, Err(error))) => Err(error),
                         Ok((pipe, Ok(()))) => Ok(HcsSerialConsole {
                             pipe,
                             capture: None,
@@ -155,28 +306,14 @@ impl HcsSerialListener {
                             serial_tail: Vec::new(),
                             serial_bytes_read: 0,
                         }),
-                        Ok((_, Err(error))) => Err(error),
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            worker.join().map_err(|_| {
-                                io::Error::other("HCS serial pipe connection worker panicked")
-                            })?;
-                            Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "HCS serial pipe connection worker stopped unexpectedly",
-                            ))
-                        }
-                        Err(mpsc::TryRecvError::Empty) => Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!(
-                                "guest did not connect to the HCS serial pipe before the deadline; cancellation failed: {cancel_error}"
-                            ),
+                        Err(_) => Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "HCS serial pipe connection worker stopped unexpectedly",
                         )),
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    worker.join().map_err(|_| {
-                        io::Error::other("HCS serial pipe connection worker panicked")
-                    })?;
+                    worker.join()?;
                     Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "HCS serial pipe connection worker stopped unexpectedly",
@@ -318,46 +455,61 @@ impl HcsSerialConsole {
         {
             use std::{io::Write, sync::mpsc, thread};
 
+            let interrupt_handler = ConsoleInterruptHandler::register()?;
             let mut input_pipe = self.pipe.try_clone()?;
             let (sender, receiver) = mpsc::sync_channel(1);
-            let input = thread::spawn(move || {
+            let input = CancelableWorker::new(thread::spawn(move || {
                 let result = io::copy(&mut io::stdin().lock(), &mut input_pipe).map(|_| ());
                 let _ = sender.send(result);
-            });
-            let mut output = io::stdout().lock();
-            loop {
-                if let Some(bytes) = self.read_available()? {
-                    if bytes.is_empty() {
-                        break;
+            }));
+            let console_result = loop {
+                if CONSOLE_INTERRUPT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    if let Err(error) = write_guest_interrupt(&mut self.pipe) {
+                        break Err(error);
                     }
-                    output.write_all(&bytes)?;
-                    output.flush()?;
+                }
+                let available = match self.read_available() {
+                    Ok(available) => available,
+                    Err(error) => break Err(error),
+                };
+                if let Some(bytes) = available {
+                    if bytes.is_empty() {
+                        break Ok(());
+                    }
+                    let mut output = io::stdout().lock();
+                    if let Err(error) = output.write_all(&bytes).and_then(|_| output.flush()) {
+                        break Err(error);
+                    }
                 } else {
                     match receiver.try_recv() {
-                        Ok(result) => {
-                            result?;
-                            break;
-                        }
+                        Ok(result) => break result,
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            return Err(io::Error::new(
+                            break Err(io::Error::new(
                                 io::ErrorKind::BrokenPipe,
                                 "interactive terminal input worker stopped unexpectedly",
                             ));
                         }
-                        Err(mpsc::TryRecvError::Empty) if input.is_finished() => break,
+                        Err(mpsc::TryRecvError::Empty) if input.is_finished() => break Ok(()),
                         Err(mpsc::TryRecvError::Empty) => {
                             thread::sleep(Duration::from_millis(10));
                         }
                     }
                 }
+            };
+            let input_join = input.cancel_and_join();
+            let handler_result = interrupt_handler.unregister();
+            let input_result = receiver.try_recv().unwrap_or(Ok(()));
+            console_result?;
+            input_join.map_err(|error| {
+                io::Error::other(format!(
+                    "guest console closed but stdin worker could not be canceled: {error}"
+                ))
+            })?;
+            handler_result?;
+            match input_result {
+                Err(error) if error.raw_os_error() == Some(995) => Ok(()),
+                result => result,
             }
-            if !input.is_finished() {
-                return Ok(());
-            }
-            input
-                .join()
-                .map_err(|_| io::Error::other("interactive terminal input worker panicked"))?;
-            Ok(())
         }
         #[cfg(not(windows))]
         {
@@ -559,6 +711,54 @@ mod tests {
             shell_quote("printf '%s\\n' \"$HOME\"; echo x"),
             "'printf '\\''%s\\n'\\'' \"$HOME\"; echo x'"
         );
+    }
+
+    #[test]
+    fn guest_interrupt_is_encoded_as_terminal_ctrl_c() {
+        let mut bytes = Vec::new();
+        write_guest_interrupt(&mut bytes).expect("write guest interrupt");
+        assert_eq!(bytes, [0x03]);
+    }
+
+    #[test]
+    fn synchronous_io_cancellation_retries_when_worker_is_between_reads() {
+        let mut cancellation_attempts = 0;
+        let mut finished_checks = 0;
+        retry_synchronous_io_cancellation(
+            || {
+                finished_checks += 1;
+                false
+            },
+            || {
+                cancellation_attempts += 1;
+                if cancellation_attempts == 1 {
+                    Err(1168)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("retry cancellation after the no-I/O-pending race");
+        assert_eq!(cancellation_attempts, 2);
+        assert_eq!(finished_checks, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn console_interrupt_handler_registers_and_unregisters() {
+        let first = ConsoleInterruptHandler::register().expect("register handler");
+        let second = match ConsoleInterruptHandler::register() {
+            Ok(_) => panic!("a second console must not replace the process-wide handler owner"),
+            Err(error) => error,
+        };
+        assert_eq!(second.kind(), io::ErrorKind::AlreadyExists);
+        first.unregister().expect("unregister handler");
+        for _ in 0..3 {
+            ConsoleInterruptHandler::register()
+                .expect("register handler")
+                .unregister()
+                .expect("unregister handler");
+        }
     }
 
     #[test]

@@ -1,6 +1,34 @@
 use rux_hypervisor::{LifecycleError, VmConfig};
 use std::path::{Path, PathBuf};
 
+const DEFAULT_LINUX_KERNEL_CMDLINE: &str =
+    "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200 rdinit=/init panic=-1";
+
+fn linux_kernel_cmdline(config: &VmConfig) -> Result<String, LifecycleError> {
+    let mut command_line = config
+        .kernel_cmdline
+        .as_deref()
+        .unwrap_or(DEFAULT_LINUX_KERNEL_CMDLINE)
+        .to_owned();
+    if config.data_disk_path.is_some() {
+        if command_line
+            .split_ascii_whitespace()
+            .any(|argument| argument.starts_with("rux.data_disk="))
+        {
+            return Err(LifecycleError::InvalidConfiguration(
+                "kernel command line must not override the Rux data disk device".into(),
+            ));
+        }
+        command_line.push_str(" rux.data_disk=/dev/sda");
+    }
+    if command_line.len() > 4096 {
+        return Err(LifecycleError::InvalidConfiguration(
+            "Linux kernel command line exceeds 4096 bytes after adding the data disk option".into(),
+        ));
+    }
+    Ok(command_line)
+}
+
 pub(super) fn build_compute_system_configuration(
     config: &VmConfig,
 ) -> Result<String, LifecycleError> {
@@ -25,10 +53,7 @@ pub(super) fn build_compute_system_configuration(
                 "HCS serial console must use a local named pipe".into(),
             ));
         }
-        let kernel_cmdline = config
-            .kernel_cmdline
-            .as_deref()
-            .unwrap_or("8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200 rdinit=/init panic=-1");
+        let kernel_cmdline = linux_kernel_cmdline(config)?;
         if !kernel_cmdline
             .split_ascii_whitespace()
             .any(|argument| argument == "console=ttyS0" || argument.starts_with("console=ttyS0,"))
@@ -36,6 +61,35 @@ pub(super) fn build_compute_system_configuration(
             return Err(LifecycleError::InvalidConfiguration(
                 "Linux direct boot command line must enable console=ttyS0".into(),
             ));
+        }
+        let mut devices = serde_json::json!({
+            "ComPorts": {
+                "0": { "NamedPipe": console_pipe_path }
+            }
+        });
+        if let Some(data_disk_path) = &config.data_disk_path {
+            let data_disk_path = path_as_str(
+                data_disk_path,
+                "HCS persistent data disk path must be valid Unicode",
+            )?;
+            if !Path::new(data_disk_path)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"))
+            {
+                return Err(LifecycleError::InvalidConfiguration(
+                    "HCS persistent data disk must use the .vhdx format".into(),
+                ));
+            }
+            devices["Scsi"] = serde_json::json!({
+                "Data disk": {
+                    "Attachments": {
+                        "0": {
+                            "Type": "VirtualDisk",
+                            "Path": data_disk_path
+                        }
+                    }
+                }
+            });
         }
         (
             2,
@@ -46,11 +100,7 @@ pub(super) fn build_compute_system_configuration(
                     "KernelCmdLine": kernel_cmdline
                 }
             }),
-            serde_json::json!({
-                "ComPorts": {
-                    "0": { "NamedPipe": console_pipe_path }
-                }
-            }),
+            devices,
         )
     } else {
         let disk_path = config
@@ -407,6 +457,9 @@ mod native {
                     })?,
                     "initrd",
                 )?);
+                if let Some(data_disk_path) = config.data_disk_path.as_deref() {
+                    resolved_config.data_disk_path = Some(validate_boot_disk(data_disk_path)?);
+                }
             }
             let document = build_compute_system_configuration(&resolved_config)?;
             let id = wide(&config.name);
@@ -596,6 +649,9 @@ mod native {
                     })?,
                     "initrd",
                 )?);
+                if let Some(data_disk_path) = config.data_disk_path.as_deref() {
+                    config.data_disk_path = Some(validate_boot_disk(data_disk_path)?);
+                }
             } else {
                 return Err(LifecycleError::InvalidConfiguration(
                     "HCS Linux VMs require a bootable VHDX or Linux direct-boot kernel/initrd"
@@ -797,6 +853,7 @@ mod native {
         let mut paths = Vec::new();
         for path in [
             config.boot_disk_path.as_ref(),
+            config.data_disk_path.as_ref(),
             config.kernel_path.as_ref(),
             config.initrd_path.as_ref(),
         ]
@@ -855,6 +912,7 @@ mod tests {
             cpus: 2,
             memory_mb: 1024,
             boot_disk_path: Some(PathBuf::from(r"C:\Rux\linux.vhdx")),
+            data_disk_path: None,
             kernel_path: None,
             initrd_path: None,
             kernel_cmdline: None,
@@ -896,6 +954,7 @@ mod tests {
             cpus: 2,
             memory_mb: 512,
             boot_disk_path: None,
+            data_disk_path: None,
             kernel_path: Some(PathBuf::from(r"C:\Rux\vmlinuz-virt")),
             initrd_path: Some(PathBuf::from(r"C:\Rux\initramfs.cpio.gz")),
             kernel_cmdline: Some("console=ttyS0,115200 rdinit=/init panic=-1".into()),
@@ -937,12 +996,52 @@ mod tests {
     }
 
     #[test]
+    fn direct_boot_data_disk_is_selected_as_linux_sda() {
+        let mut config = VmConfig {
+            name: "rux-linux-data".into(),
+            cpus: 1,
+            memory_mb: 512,
+            boot_disk_path: None,
+            data_disk_path: Some(PathBuf::from(r"C:\Rux\data.vhdx")),
+            kernel_path: Some(PathBuf::from(r"C:\Rux\vmlinuz")),
+            initrd_path: Some(PathBuf::from(r"C:\Rux\initrd.cpio.gz")),
+            kernel_cmdline: None,
+            console_pipe_path: Some(PathBuf::from(r"\\.\pipe\rux-linux-data")),
+        };
+        let document: serde_json::Value =
+            serde_json::from_str(&build_compute_system_configuration(&config).expect("HCS config"))
+                .expect("valid HCS JSON");
+        assert_eq!(
+            document["VirtualMachine"]["Chipset"]["LinuxKernelDirect"]["KernelCmdLine"],
+            format!("{DEFAULT_LINUX_KERNEL_CMDLINE} rux.data_disk=/dev/sda")
+        );
+        assert_eq!(
+            document["VirtualMachine"]["Devices"]["Scsi"]["Data disk"]["Attachments"]["0"]["Path"],
+            r"C:\Rux\data.vhdx"
+        );
+
+        config.kernel_cmdline = Some("console=ttyS0,115200 rux.data_disk=/dev/sdb".into());
+        assert!(matches!(
+            build_compute_system_configuration(&config),
+            Err(LifecycleError::InvalidConfiguration(_))
+        ));
+
+        config.kernel_cmdline = Some(format!("console=ttyS0,115200 {}", "x".repeat(4090)));
+        assert!(matches!(
+            linux_kernel_cmdline(&config),
+            Err(LifecycleError::InvalidConfiguration(message))
+                if message.contains("exceeds 4096 bytes")
+        ));
+    }
+
+    #[test]
     fn hcs_document_rejects_missing_or_non_vhdx_boot_disks() {
         let mut config = VmConfig {
             name: "rux-test".into(),
             cpus: 1,
             memory_mb: 512,
             boot_disk_path: None,
+            data_disk_path: None,
             kernel_path: None,
             initrd_path: None,
             kernel_cmdline: None,
@@ -967,6 +1066,7 @@ mod tests {
             cpus: 1,
             memory_mb: 512,
             boot_disk_path: None,
+            data_disk_path: None,
             kernel_path: Some(PathBuf::from(r"C:\Rux\vmlinuz-virt")),
             initrd_path: Some(PathBuf::from(r"C:\Rux\initramfs.cpio.gz")),
             kernel_cmdline: Some("rdinit=/init".into()),
@@ -1018,6 +1118,7 @@ mod tests {
             cpus: 2,
             memory_mb: 1024,
             boot_disk_path: None,
+            data_disk_path: None,
             kernel_path: Some(PathBuf::from(r"C:\Rux\linux")),
             initrd_path: Some(PathBuf::from(r"C:\Rux\initrd")),
             kernel_cmdline: None,
@@ -1030,5 +1131,47 @@ mod tests {
                 PathBuf::from(r"C:\Rux\initrd")
             ]
         );
+    }
+
+    #[test]
+    fn direct_boot_attaches_optional_persistent_data_vhdx() {
+        let config = VmConfig {
+            name: "rux-data-disk".into(),
+            cpus: 1,
+            memory_mb: 512,
+            boot_disk_path: None,
+            data_disk_path: Some(PathBuf::from(r"C:\Rux\data.vhdx")),
+            kernel_path: Some(PathBuf::from(r"C:\Rux\vmlinuz")),
+            initrd_path: Some(PathBuf::from(r"C:\Rux\initrd.cpio.gz")),
+            kernel_cmdline: None,
+            console_pipe_path: Some(PathBuf::from(r"\\.\pipe\rux-data-disk")),
+        };
+        let document: serde_json::Value =
+            serde_json::from_str(&build_compute_system_configuration(&config).unwrap()).unwrap();
+        assert!(document["VirtualMachine"]["Chipset"]["LinuxKernelDirect"].is_object());
+        assert!(document["VirtualMachine"]["Chipset"]["Uefi"].is_null());
+        assert_eq!(
+            document["VirtualMachine"]["Devices"]["Scsi"]["Data disk"]["Attachments"]["0"]["Path"],
+            r"C:\Rux\data.vhdx"
+        );
+
+        let mut invalid_config = config;
+        invalid_config.data_disk_path = Some(PathBuf::from(r"C:\Rux\data.raw"));
+        assert!(matches!(
+            build_compute_system_configuration(&invalid_config),
+            Err(LifecycleError::InvalidConfiguration(_))
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn rejects_missing_persistent_data_vhdx_before_hcs_creation() {
+        let path =
+            std::env::temp_dir().join(format!("rux-missing-data-disk-{}.vhdx", std::process::id()));
+        assert!(matches!(
+            validate_boot_disk(&path),
+            Err(LifecycleError::InvalidConfiguration(message))
+                if message.contains("does not exist")
+        ));
     }
 }

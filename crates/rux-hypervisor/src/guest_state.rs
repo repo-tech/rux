@@ -31,6 +31,9 @@ pub struct GuestRecord {
     pub control_pipe: PathBuf,
     pub kernel_path: PathBuf,
     pub initrd_path: PathBuf,
+    /// Optional preformatted ext4 VHDX attached to a direct-boot guest; retained for restart.
+    #[serde(default)]
+    pub data_disk_path: Option<PathBuf>,
     pub cpus: u32,
     pub memory_mb: u32,
     pub state: crate::VmState,
@@ -213,6 +216,7 @@ mod tests {
             control_pipe: control_pipe_path("ubuntu-dev"),
             kernel_path: PathBuf::from("vmlinuz"),
             initrd_path: PathBuf::from("initrd.cpio.gz"),
+            data_disk_path: Some(PathBuf::from("rootfs.vhdx")),
             cpus: 1,
             memory_mb: 384,
             state: crate::VmState::Running,
@@ -246,5 +250,41 @@ mod tests {
         let resp_json = serde_json::to_string(&resp).unwrap();
         let resp_decoded: GuestControlResponse = serde_json::from_str(&resp_json).unwrap();
         assert_eq!(resp_decoded, resp);
+    }
+
+    #[test]
+    fn older_guest_records_load_without_a_data_disk_path() {
+        let mut record = serde_json::json!({
+            "name": "ubuntu-dev",
+            "pid": 4242,
+            "control_pipe": r"\\.\pipe\rux-ctl-ubuntu-dev",
+            "kernel_path": "vmlinuz",
+            "initrd_path": "initrd.cpio.gz",
+            "cpus": 1,
+            "memory_mb": 512,
+            "state": "Running",
+            "started_at_epoch_s": 123456,
+            "shutdown_mode": null,
+            "idle_shutdown_seconds": 300
+        });
+        record.as_object_mut().unwrap().remove("data_disk_path");
+
+        let loaded: GuestRecord = serde_json::from_value(record).unwrap();
+        assert_eq!(loaded.data_disk_path, None);
+    }
+
+    #[test]
+    fn rejects_corrupted_guest_state_instead_of_defaulting_fields() {
+        let dir = temp_dir("corrupt");
+        let registry = GuestRegistry::new(&dir);
+        fs::create_dir_all(registry.root()).unwrap();
+        fs::write(registry.root().join("ubuntu-dev.json"), b"{not-json").unwrap();
+
+        let error = registry
+            .load("ubuntu-dev")
+            .expect_err("corrupted state must not load");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(registry.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

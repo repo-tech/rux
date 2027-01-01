@@ -5,7 +5,10 @@ pub use cache::{
     BootArtifactCache, CacheError, CacheStats, CacheStatus, CacheVerifyReport, CachedArtifact,
     INITRAMFS_BUILDER_VERSION,
 };
-pub use initramfs::{build_ubuntu_initramfs, InitramfsError, UbuntuRootfsInfo};
+pub use initramfs::{
+    build_ubuntu_initramfs, build_ubuntu_initramfs_with_profile, inspect_initramfs,
+    InitramfsArtifactInfo, InitramfsError, InitramfsProfile, UbuntuRootfsInfo,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
