@@ -8,6 +8,52 @@ const MAX_CONSOLE_BUFFER: usize = 16 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_SERIAL_LINE_BYTES: usize = 3072;
 const MAX_ERROR_CONTEXT_BYTES: usize = 8192;
+#[cfg(windows)]
+static CONSOLE_INTERRUPT_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_console_interrupt(event: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+    if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+        CONSOLE_INTERRUPT_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        1
+    } else {
+        0
+    }
+}
+
+fn write_guest_interrupt(writer: &mut impl std::io::Write) -> io::Result<()> {
+    writer.write_all(&[0x03])?;
+    writer.flush()
+}
+
+#[cfg(windows)]
+struct ConsoleInterruptHandler;
+
+#[cfg(windows)]
+impl ConsoleInterruptHandler {
+    fn register() -> io::Result<Self> {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        if unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleInterruptHandler {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 0) };
+        CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestCommandOutput {
@@ -316,48 +362,74 @@ impl HcsSerialConsole {
     pub fn interactive(&mut self) -> io::Result<()> {
         #[cfg(windows)]
         {
-            use std::{io::Write, sync::mpsc, thread};
+            use std::{io::Write, os::windows::io::AsRawHandle, sync::mpsc, thread};
+            use windows_sys::Win32::{Foundation::HANDLE, System::IO::CancelSynchronousIo};
 
+            let _interrupt_handler = ConsoleInterruptHandler::register()?;
             let mut input_pipe = self.pipe.try_clone()?;
             let (sender, receiver) = mpsc::sync_channel(1);
             let input = thread::spawn(move || {
                 let result = io::copy(&mut io::stdin().lock(), &mut input_pipe).map(|_| ());
                 let _ = sender.send(result);
             });
-            let mut output = io::stdout().lock();
-            loop {
-                if let Some(bytes) = self.read_available()? {
-                    if bytes.is_empty() {
-                        break;
+            let console_result = loop {
+                if CONSOLE_INTERRUPT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    if let Err(error) = write_guest_interrupt(&mut self.pipe) {
+                        break Err(error);
                     }
-                    output.write_all(&bytes)?;
-                    output.flush()?;
+                }
+                let available = match self.read_available() {
+                    Ok(available) => available,
+                    Err(error) => break Err(error),
+                };
+                if let Some(bytes) = available {
+                    if bytes.is_empty() {
+                        break Ok(());
+                    }
+                    let mut output = io::stdout().lock();
+                    if let Err(error) = output.write_all(&bytes).and_then(|_| output.flush()) {
+                        break Err(error);
+                    }
                 } else {
                     match receiver.try_recv() {
-                        Ok(result) => {
-                            result?;
-                            break;
-                        }
+                        Ok(result) => break result,
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            return Err(io::Error::new(
+                            break Err(io::Error::new(
                                 io::ErrorKind::BrokenPipe,
                                 "interactive terminal input worker stopped unexpectedly",
                             ));
                         }
-                        Err(mpsc::TryRecvError::Empty) if input.is_finished() => break,
+                        Err(mpsc::TryRecvError::Empty) if input.is_finished() => break Ok(()),
                         Err(mpsc::TryRecvError::Empty) => {
                             thread::sleep(Duration::from_millis(10));
                         }
                     }
                 }
-            }
-            if !input.is_finished() {
-                return Ok(());
-            }
-            input
+            };
+            let cancel_error = if !input.is_finished()
+                && unsafe { CancelSynchronousIo(input.as_raw_handle() as HANDLE) } == 0
+                && !input.is_finished()
+            {
+                Some(io::Error::other(format!(
+                    "guest console closed but stdin worker could not be canceled: {}",
+                    io::Error::last_os_error()
+                )))
+            } else {
+                None
+            };
+            let input_join = input
                 .join()
-                .map_err(|_| io::Error::other("interactive terminal input worker panicked"))?;
-            Ok(())
+                .map_err(|_| io::Error::other("interactive terminal input worker panicked"));
+            let input_result = receiver.try_recv().unwrap_or(Ok(()));
+            console_result?;
+            if let Some(error) = cancel_error {
+                return Err(error);
+            }
+            input_join?;
+            match input_result {
+                Err(error) if error.raw_os_error() == Some(995) => Ok(()),
+                result => result,
+            }
         }
         #[cfg(not(windows))]
         {
@@ -559,6 +631,20 @@ mod tests {
             shell_quote("printf '%s\\n' \"$HOME\"; echo x"),
             "'printf '\\''%s\\n'\\'' \"$HOME\"; echo x'"
         );
+    }
+
+    #[test]
+    fn guest_interrupt_is_encoded_as_terminal_ctrl_c() {
+        let mut bytes = Vec::new();
+        write_guest_interrupt(&mut bytes).expect("write guest interrupt");
+        assert_eq!(bytes, [0x03]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn console_interrupt_handler_registers_and_unregisters() {
+        let handler = ConsoleInterruptHandler::register().expect("register handler");
+        drop(handler);
     }
 
     #[test]
