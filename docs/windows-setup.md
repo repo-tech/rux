@@ -27,14 +27,27 @@ cargo +stable-x86_64-pc-windows-msvc test --target x86_64-pc-windows-msvc --work
 cargo +stable-x86_64-pc-windows-msvc clippy --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings
 ```
 
-On this Windows 10 host, the Rust 1.98 GNU-target test executable exits before
-starting its test harness with `0xc0000139 (STATUS_ENTRYPOINT_NOT_FOUND)`. Its
-import table requests `WakeByAddressSingle` from `KERNEL32.dll`, which the host
-does not export; `KernelBase.dll` exports that function. This is a GNU-target
-binary import mismatch, not a test assertion or an HCS failure. GNU-target
-`cargo check` and Clippy can still be used for compile-time validation. Local
-execution of Windows tests requires the MSVC linker and Windows SDK described
-above; the regular Windows CI job is the MSVC test path.
+On this Windows 10 host, Rust 1.98 and 1.101 GNU-target test executables exit
+before their test harness starts with `0xc0000139 (STATUS_ENTRYPOINT_NOT_FOUND)`.
+The import table requests `WakeByAddressSingle` from `KERNEL32.dll`, which the
+host does not export; `KernelBase.dll` exports that function. This is a
+GNU-target binary import mismatch, not a test assertion or an HCS failure. The
+Rust 1.98 GNU workspace run completed 38 tests and skipped the opt-in HCS test
+before the Windows platform test binary failed to start. GNU-target check and
+strict Clippy remain useful compile-time validation, but they do not count as
+Windows test execution:
+
+```powershell
+cargo +stable-x86_64-pc-windows-gnu check --workspace
+cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings
+```
+
+The CI workflow keeps a Windows GNU compile job separate from the Windows MSVC
+job, which runs the executable workspace tests and platform regression tests.
+Local execution of Windows tests requires the MSVC linker and Windows SDK
+described above. This GNU import mismatch still needs a supported toolchain or
+import-library fix before GNU-target tests can be considered reliable on this
+Windows 10 host.
 
 ## Diagnostics
 

@@ -11,6 +11,9 @@ const MAX_ERROR_CONTEXT_BYTES: usize = 8192;
 #[cfg(windows)]
 static CONSOLE_INTERRUPT_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static CONSOLE_INTERRUPT_HANDLER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 unsafe extern "system" fn handle_console_interrupt(event: u32) -> i32 {
@@ -121,8 +124,22 @@ impl ConsoleInterruptHandler {
     fn register() -> io::Result<Self> {
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
+        CONSOLE_INTERRUPT_HANDLER_ACTIVE
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another interactive guest console already owns the process interrupt handler",
+                )
+            })?;
         CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
         if unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 1) } == 0 {
+            CONSOLE_INTERRUPT_HANDLER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
             return Err(io::Error::last_os_error());
         }
         Ok(Self { registered: true })
@@ -136,6 +153,7 @@ impl ConsoleInterruptHandler {
         }
         self.registered = false;
         CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        CONSOLE_INTERRUPT_HANDLER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 }
@@ -146,8 +164,10 @@ impl Drop for ConsoleInterruptHandler {
         if self.registered {
             use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
-            unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 0) };
-            CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            if unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 0) } != 0 {
+                CONSOLE_INTERRUPT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                CONSOLE_INTERRUPT_HANDLER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
@@ -726,6 +746,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn console_interrupt_handler_registers_and_unregisters() {
+        let first = ConsoleInterruptHandler::register().expect("register handler");
+        let second = match ConsoleInterruptHandler::register() {
+            Ok(_) => panic!("a second console must not replace the process-wide handler owner"),
+            Err(error) => error,
+        };
+        assert_eq!(second.kind(), io::ErrorKind::AlreadyExists);
+        first.unregister().expect("unregister handler");
         for _ in 0..3 {
             ConsoleInterruptHandler::register()
                 .expect("register handler")
